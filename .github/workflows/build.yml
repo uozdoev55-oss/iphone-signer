@@ -8,7 +8,7 @@ jobs:
         run: |
           git clone https://github.com/thangaraj26/sideloadATV app-src
           git -C app-src checkout 689cce1317884ef28dc30d6db37dda6c45017988
-          git clone --depth 1 https://github.com/claration/impactor app-src/rust/impactor-src
+          git clone --depth 1 https://github.com/claration/impactor /tmp/impactor-src
 
       - uses: actions/setup-java@v5
         with:
@@ -38,8 +38,8 @@ jobs:
           edit(m, 'import com.darkshadow.sideloadatv.discovery.DevicesScreen', '''import com.darkshadow.sideloadatv.discovery.DevicesScreen
           import com.darkshadow.sideloadatv.IphoneScreen''')
 
-          # 2. Index local crates inside claration/impactor
-          impactor_root = pathlib.Path('rust/impactor-src')
+          # 2. Index local crates inside /tmp/impactor-src (outside app-src/rust workspace)
+          impactor_root = pathlib.Path('/tmp/impactor-src')
           local_crates = {}
           for toml in impactor_root.rglob('Cargo.toml'):
               txt = toml.read_text(errors='ignore')
@@ -47,7 +47,7 @@ jobs:
               if m_pkg:
                   name = m_pkg.group(1)
                   if name not in local_crates:
-                      local_crates[name] = os.path.abspath(toml.parent)
+                      local_crates[name] = str(toml.parent.resolve())
 
           repo_map = {
               'https://github.com/PlumeImpactor/plume-apple-platform-rs': local_crates.get('apple-codesign'),
@@ -58,8 +58,6 @@ jobs:
 
           # 3. Replace all dead PlumeImpactor git URLs with local paths
           for p in pathlib.Path('rust').rglob('Cargo.toml'):
-              if impactor_root in p.parents:
-                  continue
               s = p.read_text()
               orig = s
               for old_url, local_path in repo_map.items():
