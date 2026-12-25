@@ -4,23 +4,30 @@ jobs:
   apk:
     runs-on: ubuntu-latest
     steps:
-      - name: Get sideloadATV (pinned version)
+      - name: Get sources
         run: |
           git clone https://github.com/thangaraj26/sideloadATV app-src
           git -C app-src checkout 689cce1317884ef28dc30d6db37dda6c45017988
-      - uses: actions/setup-java@v4
-        with: { distribution: temurin, java-version: '17' }
-      - name: Adapt for iPhone
+          git clone --depth 1 https://github.com/claration/impactor app-src/rust/impactor-src
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Adapt for iPhone & fix dependencies
         run: |
           cd app-src
           cat > patch.py <<'PY'
-          import re, pathlib
+          import os, re, pathlib
+
           root = 'app/src/main/java/com/darkshadow/sideloadatv/'
           def edit(f, a, b):
               s = open(f).read()
               assert a in s, (f, a)
               open(f, 'w').write(s.replace(a, b))
-          # request iOS profiles instead of tvOS
+
+          # 1. Switch tvOS -> iOS profiles & add iPhone screen
           edit('rust/ffi/src/signing.rs', 'Some(DeviceType::Tvos)', 'None')
           m = root + 'MainActivity.kt'
           edit(m, 'startDestination = "devices"', 'startDestination = "iphone"')
@@ -30,21 +37,53 @@ jobs:
                   composable("account") {''')
           edit(m, 'import com.darkshadow.sideloadatv.discovery.DevicesScreen', '''import com.darkshadow.sideloadatv.discovery.DevicesScreen
           import com.darkshadow.sideloadatv.IphoneScreen''')
-          # replace dead PlumeImpactor git repos
+
+          # 2. Index local crates inside claration/impactor
+          impactor_root = pathlib.Path('rust/impactor-src')
+          local_crates = {}
+          for toml in impactor_root.rglob('Cargo.toml'):
+              txt = toml.read_text(errors='ignore')
+              m_pkg = re.search(r'(?ms)^\[package\].*?^name\s*=\s*"([^"]+)"', txt)
+              if m_pkg:
+                  name = m_pkg.group(1)
+                  if name not in local_crates:
+                      local_crates[name] = os.path.abspath(toml.parent)
+
+          repo_map = {
+              'https://github.com/PlumeImpactor/plume-apple-platform-rs': local_crates.get('apple-codesign'),
+              'https://github.com/PlumeImpactor/omnisette': local_crates.get('omnisette'),
+              'https://github.com/PlumeImpactor/decompress': local_crates.get('decompress'),
+          }
+          print("Resolved local crates:", repo_map)
+
+          # 3. Replace all dead PlumeImpactor git URLs with local paths
           for p in pathlib.Path('rust').rglob('Cargo.toml'):
+              if impactor_root in p.parents:
+                  continue
               s = p.read_text()
               orig = s
-              if 'plume-apple-platform-rs' in s:
-                  s = re.sub(r'apple-codesign\s*=\s*\{[^}]*plume-apple-platform-rs[^}]*\}', 'apple-codesign = "0.29"', s)
-              if 'PlumeImpactor/omnisette' in s or 'PlumeImpactor/decompress' in s:
-                  s = s.replace('https://github.com/PlumeImpactor/omnisette', 'https://github.com/claration/impactor')
-                  s = s.replace('https://github.com/PlumeImpactor/decompress', 'https://github.com/claration/impactor')
-                  s = re.sub(r',\s*rev\s*=\s*"[^"]*"', '', s)
+              for old_url, local_path in repo_map.items():
+                  if old_url in s and local_path:
+                      s = re.sub(
+                          r'git\s*=\s*"' + re.escape(old_url) + r'"',
+                          f'path = "{local_path}"',
+                          s
+                      )
+                      s = re.sub(r',\s*(?:rev|branch|tag)\s*=\s*"[^"]*"', '', s)
               if s != orig:
                   p.write_text(s)
+
+          # 4. Ensure crates.io apple-codesign also uses the patched local crate
+          if local_crates.get('apple-codesign'):
+              ws_toml = pathlib.Path('rust/Cargo.toml')
+              ws_txt = ws_toml.read_text()
+              if '[patch.crates-io]' not in ws_txt:
+                  ws_txt += f'\n[patch.crates-io]\napple-codesign = {{ path = "{local_crates["apple-codesign"]}" }}\n'
+                  ws_toml.write_text(ws_txt)
           PY
           python3 patch.py
           rm -f rust/Cargo.lock
+
           cat > app/src/main/java/com/darkshadow/sideloadatv/IphoneScreen.kt <<'KT'
           package com.darkshadow.sideloadatv
 
@@ -69,7 +108,7 @@ jobs:
               val context = LocalContext.current
               val scope = rememberCoroutineScope()
               var udid by remember { mutableStateOf("") }
-              var status by remember { mutableStateOf("") }
+              var status by remember { mutableStateOf("Войдите в Apple ID и введите UDID вашего iPhone.") }
               var signed by remember { mutableStateOf<String?>(null) }
               var busy by remember { mutableStateOf(false) }
 
@@ -77,59 +116,117 @@ jobs:
                   val path = signed
                   if (uri != null && path != null) scope.launch(Dispatchers.IO) {
                       status = runCatching {
-                          context.contentResolver.openOutputStream(uri)!!.use { out -> File(path).inputStream().use { it.copyTo(out) } }
-                          "Сохранено. Установите этот файл через PairingOTG, кнопка 3."
-                      }.getOrElse { "Ошибка: ${it.message}" }
+                          context.contentResolver.openOutputStream(uri)!!.use { out ->
+                              File(path).inputStream().use { it.copyTo(out) }
+                          }
+                          "Готово! Установите сохранённый signed.ipa через PairingOTG (кнопка 3)."
+                      }.getOrElse { "Ошибка сохранения: ${it.message}" }
                   }
               }
+
               val pick = rememberLauncherForActivityResult(OpenDocument()) { uri: Uri? ->
                   val account = identity
                   if (uri != null && account != null) scope.launch {
                       busy = true
                       signed = null
-                      status = "Подписываю, подождите..."
+                      status = "Подписываю IPA, подождите 10–30 секунд..."
                       try {
                           signed = withContext(Dispatchers.IO) {
                               val input = File(context.cacheDir, "input.ipa")
-                              context.contentResolver.openInputStream(uri)!!.use { i -> input.outputStream().use { i.copyTo(it) } }
+                              context.contentResolver.openInputStream(uri)!!.use { i ->
+                                  input.outputStream().use { i.copyTo(it) }
+                              }
                               val session = account.buildSigningSession(context.filesDir.absolutePath)
                               val team = session.listTeams().first()
-                              session.signIpa(input.absolutePath, team.id, udid.trim(), "iPhone",
-                                  context.filesDir.absolutePath, context.cacheDir.absolutePath)
+                              session.signIpa(
+                                  input.absolutePath,
+                                  team.id,
+                                  udid.trim(),
+                                  "iPhone",
+                                  context.filesDir.absolutePath,
+                                  context.cacheDir.absolutePath
+                              )
                           }
-                          status = "Подписано. Сохраните файл."
+                          status = "Подписано успешно! Нажмите «4. Сохранить»."
                       } catch (e: Exception) {
-                          status = "Ошибка: ${e.message}"
+                          status = "Ошибка подписи: ${e.message}"
+                      } finally {
+                          busy = false
                       }
-                      busy = false
                   }
               }
 
-              Column(Modifier.fillMaxSize().safeDrawingPadding().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                  Button(onClick = onAccount) { Text(if (identity == null) "1. Войти в Apple ID" else "Аккаунт Apple ID") }
-                  OutlinedTextField(udid, { udid = it }, label = { Text("2. UDID iPhone") }, modifier = Modifier.fillMaxWidth())
-                  Button(enabled = !busy && identity != null && udid.isNotBlank(), onClick = { pick.launch(arrayOf("*/*")) }) {
+              Column(
+                  Modifier
+                      .fillMaxSize()
+                      .safeDrawingPadding()
+                      .padding(16.dp),
+                  verticalArrangement = Arrangement.spacedBy(12.dp)
+              ) {
+                  Button(
+                      onClick = onAccount,
+                      modifier = Modifier.fillMaxWidth()
+                  ) {
+                      Text(if (identity == null) "1. Войти в Apple ID" else "Аккаунт Apple ID (подключён)")
+                  }
+                  OutlinedTextField(
+                      value = udid,
+                      onValueChange = { udid = it },
+                      label = { Text("2. UDID iPhone") },
+                      singleLine = true,
+                      modifier = Modifier.fillMaxWidth()
+                  )
+                  Button(
+                      enabled = !busy && identity != null && udid.isNotBlank(),
+                      onClick = { pick.launch(arrayOf("*/*")) },
+                      modifier = Modifier.fillMaxWidth()
+                  ) {
                       Text("3. Выбрать и подписать IPA")
                   }
-                  Button(enabled = !busy && signed != null, onClick = { save.launch("signed.ipa") }) { Text("4. Сохранить") }
+                  Button(
+                      enabled = !busy && signed != null,
+                      onClick = { save.launch("signed.ipa") },
+                      modifier = Modifier.fillMaxWidth()
+                  ) {
+                      Text("4. Сохранить signed.ipa")
+                  }
+                  if (busy) {
+                      LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                  }
                   Text(status)
               }
           }
           KT
+
       - uses: dtolnay/rust-toolchain@stable
-        with: { targets: aarch64-linux-android }
+        with:
+          targets: aarch64-linux-android
+
       - name: Build native library
         run: |
           export ANDROID_NDK_HOME="${ANDROID_NDK_ROOT:-$ANDROID_NDK_LATEST_HOME}"
           if ! (cargo install cargo-ndk && cd app-src/rust && rustup target add aarch64-linux-android && cargo ndk -t arm64-v8a -o ../app/src/main/jniLibs build --release -p sideloadatv-ffi) > /tmp/rust.log 2>&1; then
+            echo '### Rust build error' >> "$GITHUB_STEP_SUMMARY"
             echo '```' >> "$GITHUB_STEP_SUMMARY"
-            tail -n 40 /tmp/rust.log >> "$GITHUB_STEP_SUMMARY"
+            tail -n 45 /tmp/rust.log >> "$GITHUB_STEP_SUMMARY"
             echo '```' >> "$GITHUB_STEP_SUMMARY"
             cat /tmp/rust.log
             exit 1
           fi
+
       - name: Build APK
-        run: cd app-src && chmod +x gradlew && ./gradlew assembleDebug --no-daemon
+        run: |
+          cd app-src
+          chmod +x gradlew
+          if ! ./gradlew assembleDebug --no-daemon > /tmp/gradle.log 2>&1; then
+            echo '### Gradle build error' >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            tail -n 45 /tmp/gradle.log >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            cat /tmp/gradle.log
+            exit 1
+          fi
+
       - uses: actions/upload-artifact@v4
         with:
           name: iphone-signer
