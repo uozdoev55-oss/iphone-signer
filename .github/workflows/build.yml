@@ -15,7 +15,7 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Adapt for iPhone, Android 13, tabbed UI & extended Apple ID patches
+      - name: Adapt for iPhone, Android 13+, scoped Apple patches & pro UI
         run: |
           cd app-src
           cat > patch.py <<'PY'
@@ -91,7 +91,7 @@ jobs:
                   ws_txt += f'\n[patch.crates-io]\napple-codesign = {{ path = "{local_crates["apple-codesign"]}" }}\n'
                   ws_toml.write_text(ws_txt)
 
-          # 6. Extended Apple ID / GSA patches + dynamic ANISETTE_URL
+          # 6. Scoped Apple ID patches (GSA-only vs Developer Portal safe)
           old_anisette_urls = [
               'https://ani.sidestore.io',
               'https://ani.v3.sidestore.io',
@@ -113,26 +113,31 @@ jobs:
                   for f in base.rglob(ext):
                       txt = f.read_text(errors='ignore')
                       orig = txt
-                      # Patch 1: macOS; -> Mac OS X; (safe for Rust `mod macos;`)
+                      is_gsa_file = ('gsa.apple.com' in txt or 'GsService2' in txt) and ('developerservices2.apple.com' not in txt)
+
+                      # Safe global patch 1: macOS; -> Mac OS X; (does not touch `mod macos;`)
                       for bad in ('macOS;', 'MacOS;'):
                           if bad in txt:
                               txt = txt.replace(bad, 'Mac OS X;')
                       if 'Ok(info.client_info)' in txt:
                           txt = txt.replace(
                               'Ok(info.client_info)',
-                              'Ok(info.client_info.replace("macOS;", "Mac OS X;").replace("MacOS;", "Mac OS X;").replace("com.apple.dt.Xcode", "com.apple.akd"))'
+                              'Ok(info.client_info.replace("macOS;", "Mac OS X;").replace("MacOS;", "Mac OS X;"))'
                           )
-                      # Patch 2: com.apple.dt.Xcode -> com.apple.akd
-                      if 'com.apple.dt.Xcode' in txt:
-                          txt = txt.replace('com.apple.dt.Xcode', 'com.apple.akd')
-                      # Patch 3: text/x-xml-plist -> text/xml
-                      if 'text/x-xml-plist' in txt:
-                          txt = txt.replace('text/x-xml-plist', 'text/xml')
-                      # Patch 4: Modernize outdated CFNetwork/Darwin User-Agent
+
+                      # Safe global patch 2: Modernize outdated CFNetwork/Darwin User-Agent
                       for old_ua in old_user_agents:
                           if old_ua in txt:
                               txt = txt.replace(old_ua, modern_ua)
-                      # Patch 5: Dynamic Anisette URL from env
+
+                      # Scoped GSA-only patch: avoid breaking Developer Portal plist responses
+                      if is_gsa_file:
+                          if 'com.apple.dt.Xcode' in txt:
+                              txt = txt.replace('com.apple.dt.Xcode', 'com.apple.akd')
+                          if 'text/x-xml-plist' in txt:
+                              txt = txt.replace('text/x-xml-plist', 'text/xml')
+
+                      # Dynamic Anisette URL from env
                       if f.suffix == '.rs':
                           new_lines = []
                           for line in txt.splitlines(keepends=True):
@@ -192,6 +197,8 @@ jobs:
           import java.util.Date
           import java.util.Locale
           import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.async
+          import kotlinx.coroutines.awaitAll
           import kotlinx.coroutines.launch
           import kotlinx.coroutines.withContext
 
@@ -225,12 +232,22 @@ jobs:
               var isError by remember { mutableStateOf(false) }
               var signedPath by remember { mutableStateOf<String?>(null) }
               var busy by remember { mutableStateOf(false) }
-              var pingResult by remember { mutableStateOf<String?>(null) }
+              var serverPings by remember { mutableStateOf>(emptyMap()) }
               var logs by remember { mutableStateOf(listOf("[${timeFmt.format(Date())}] Приложение запущено. Сервер: $anisetteUrl")) }
+
+              val isUdidValid = remember(udid) {
+                  val clean = udid.trim()
+                  clean.matches(Regex("^[0-9A-Fa-f]{40}$")) || clean.matches(Regex("^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{16}$"))
+              }
 
               fun addLog(msg: String) {
                   val entry = "[${timeFmt.format(Date())}] $msg"
-                  logs = (logs + entry).takeLast(50)
+                  logs = (logs + entry).takeLast(80)
+              }
+
+              fun copyText(label: String, text: String) {
+                  val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                  cm.setPrimaryClip(ClipData.newPlainText(label, text))
               }
 
               fun clearAnisetteCache(silent: Boolean = false) {
@@ -259,7 +276,6 @@ jobs:
                   if (changed) {
                       clearAnisetteCache(silent = true)
                   }
-                  pingResult = null
                   isError = false
                   status = "Выбран сервер: $clean (кэш adi.pb сброшен)"
                   addLog("Сервер переключён на $clean")
@@ -271,30 +287,36 @@ jobs:
                   prefs.edit().putString("saved_udid", clean).apply()
               }
 
-              fun testServer() {
+              fun pingSingle(url: String): String {
+                  val start = System.currentTimeMillis()
+                  return runCatching {
+                      val target = url.trimEnd('/') + "/v3/client_info"
+                      val conn = (URL(target).openConnection() as HttpURLConnection).apply {
+                          connectTimeout = 5000
+                          readTimeout = 5000
+                          requestMethod = "GET"
+                      }
+                      val code = conn.responseCode
+                      val ms = System.currentTimeMillis() - start
+                      conn.disconnect()
+                      "OK ($code, ${ms}ms)"
+                  }.getOrElse {
+                      "Недоступен"
+                  }
+              }
+
+              fun testAllServers() {
                   scope.launch {
                       busy = true
-                      pingResult = "Проверка соединения..."
-                      addLog("Пинг сервера: $anisetteUrl")
-                      val result = withContext(Dispatchers.IO) {
-                          val start = System.currentTimeMillis()
-                          runCatching {
-                              val target = anisetteUrl.trimEnd('/') + "/v3/client_info"
-                              val conn = (URL(target).openConnection() as HttpURLConnection).apply {
-                                  connectTimeout = 7000
-                                  readTimeout = 7000
-                                  requestMethod = "GET"
-                              }
-                              val code = conn.responseCode
-                              val ms = System.currentTimeMillis() - start
-                              conn.disconnect()
-                              "Доступен (HTTP $code, ${ms} мс)"
-                          }.getOrElse { e ->
-                              "Недоступен: ${e.message ?: e.javaClass.simpleName}"
-                          }
+                      addLog("Запущена проверка всех серверов...")
+                      val results = withContext(Dispatchers.IO) {
+                          presetServers.map { (_, url) ->
+                              async { url to pingSingle(url) }
+                          }.awaitAll().toMap()
                       }
-                      pingResult = result
-                      addLog("Результат пинга: $result")
+                      serverPings = results
+                      val okCount = results.values.count { it.startsWith("OK") }
+                      addLog("Проверка завершена: доступно $okCount из ${results.size}")
                       busy = false
                   }
               }
@@ -358,7 +380,7 @@ jobs:
                       busy = true
                       isError = false
                       signedPath = null
-                      status = "Подписываю IPA через $anisetteUrl..."
+                      status = "Проверяю и копирую IPA..."
                       addLog("Начата подпись IPA (сервер: $anisetteUrl)")
                       try {
                           signedPath = withContext(Dispatchers.IO) {
@@ -366,6 +388,17 @@ jobs:
                               if (input.exists()) input.delete()
                               context.contentResolver.openInputStream(uri)!!.use { i ->
                                   input.outputStream().use { i.copyTo(it) }
+                              }
+                              val sizeMb = String.format(Locale.US, "%.1f", input.length() / (1024.0 * 1024.0))
+                              val header = ByteArray(2)
+                              val readBytes = input.inputStream().use { it.read(header) }
+                              if (readBytes < 2 || header[0] != 0x50.toByte() || header[1] != 0x4B.toByte()) {
+                                  input.delete()
+                                  error("Выбранный файл не является корректным IPA/ZIP архивом ($sizeMb МБ)")
+                              }
+                              withContext(Dispatchers.Main) {
+                                  status = "Подписываю IPA ($sizeMb МБ) через $anisetteUrl..."
+                                  addLog("IPA проверен ($sizeMb МБ), запуск подписи...")
                               }
                               val session = account.buildSigningSession(context.filesDir.absolutePath)
                               val teams = session.listTeams()
@@ -478,6 +511,11 @@ jobs:
                                           value = udid,
                                           onValueChange = { updateUdid(it) },
                                           label = { Text("UDID") },
+                                          supportingText = {
+                                              if (udid.isNotBlank() && !isUdidValid) {
+                                                  Text("Проверьте формат UDID (обычно 24 или 40 символов)")
+                                              }
+                                          },
                                           singleLine = true,
                                           modifier = Modifier.fillMaxWidth()
                                       )
@@ -535,6 +573,13 @@ jobs:
                                           text = status,
                                           color = if (isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
                                       )
+                                      if (isError) {
+                                          OutlinedButton(
+                                              onClick = { copyText("error", status) }
+                                          ) {
+                                              Text("Скопировать ошибку")
+                                          }
+                                      }
                                   }
                               }
                           }
@@ -542,7 +587,7 @@ jobs:
                           1 -> {
                               ElevatedCard(modifier = Modifier.fillMaxWidth()) {
                                   Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                      Text("Сервер Anisette", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                                      Text("Серверы Anisette", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                                       OutlinedTextField(
                                           value = anisetteUrl,
                                           onValueChange = { updateServer(it) },
@@ -552,19 +597,20 @@ jobs:
                                       )
                                       presetServers.forEach { (label, url) ->
                                           val active = anisetteUrl.equals(url, ignoreCase = true)
+                                          val ping = serverPings[url]?.let { " — $it" } ?: ""
                                           if (active) {
                                               Button(
                                                   onClick = { updateServer(url) },
                                                   modifier = Modifier.fillMaxWidth()
                                               ) {
-                                                  Text("✓ $label")
+                                                  Text("✓ $label$ping")
                                               }
                                           } else {
                                               OutlinedButton(
                                                   onClick = { updateServer(url) },
                                                   modifier = Modifier.fillMaxWidth()
                                               ) {
-                                                  Text(label)
+                                                  Text("$label$ping")
                                               }
                                           }
                                       }
@@ -573,16 +619,13 @@ jobs:
 
                               ElevatedCard(modifier = Modifier.fillMaxWidth()) {
                                   Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                      Text("Инструменты", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                                      Text("Диагностика", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                                       Button(
                                           enabled = !busy,
-                                          onClick = { testServer() },
+                                          onClick = { testAllServers() },
                                           modifier = Modifier.fillMaxWidth()
                                       ) {
-                                          Text("Проверить доступность сервера")
-                                      }
-                                      if (pingResult != null) {
-                                          Text(pingResult!!, style = MaterialTheme.typography.bodySmall)
+                                          Text("Проверить все серверы")
                                       }
                                       OutlinedButton(
                                           enabled = !busy,
@@ -602,8 +645,7 @@ jobs:
                               ) {
                                   Button(
                                       onClick = {
-                                          val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                          cm.setPrimaryClip(ClipData.newPlainText("logs", logs.joinToString("\n")))
+                                          copyText("logs", logs.joinToString("\n"))
                                           status = "Логи скопированы в буфер обмена."
                                       },
                                       modifier = Modifier.weight(1f)
