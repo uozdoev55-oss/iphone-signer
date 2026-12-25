@@ -15,7 +15,7 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Adapt for iPhone & fix dependencies
+      - name: Adapt for iPhone, Android 13 & fix all dependencies
         run: |
           cd app-src
           cat > patch.py <<'PY'
@@ -38,7 +38,21 @@ jobs:
           edit(m, 'import com.darkshadow.sideloadatv.discovery.DevicesScreen', '''import com.darkshadow.sideloadatv.discovery.DevicesScreen
           import com.darkshadow.sideloadatv.IphoneScreen''')
 
-          # 2. Index local crates inside /tmp/impactor-src (outside app-src/rust workspace)
+          # 2. Android 13+ (API 33) and older Android (API 26+) phone compatibility
+          for gradle_file in pathlib.Path('app').glob('build.gradle*'):
+              g = gradle_file.read_text()
+              g = re.sub(r'minSdk\s*=?\s*\d+', 'minSdk = 26', g)
+              gradle_file.write_text(g)
+
+          manifest = pathlib.Path('app/src/main/AndroidManifest.xml')
+          if manifest.exists():
+              mf = manifest.read_text()
+              mf = mf.replace('android:name="android.software.leanback"\n        android:required="true"',
+                              'android:name="android.software.leanback"\n        android:required="false"')
+              mf = re.sub(r'(android\.software\.leanback[^>]*android:required=)"true"', r'\1"false"', mf)
+              manifest.write_text(mf)
+
+          # 3. Index local crates inside /tmp/impactor-src (outside app-src/rust workspace)
           impactor_root = pathlib.Path('/tmp/impactor-src')
           local_crates = {}
           for toml in impactor_root.rglob('Cargo.toml'):
@@ -56,7 +70,7 @@ jobs:
           }
           print("Resolved local crates:", repo_map)
 
-          # 3. Replace all dead PlumeImpactor git URLs with local paths
+          # 4. Replace all dead PlumeImpactor git URLs with local paths
           for p in pathlib.Path('rust').rglob('Cargo.toml'):
               s = p.read_text()
               orig = s
@@ -71,13 +85,34 @@ jobs:
               if s != orig:
                   p.write_text(s)
 
-          # 4. Ensure crates.io apple-codesign also uses the patched local crate
+          # 5. Ensure crates.io apple-codesign also uses the patched local crate
           if local_crates.get('apple-codesign'):
               ws_toml = pathlib.Path('rust/Cargo.toml')
               ws_txt = ws_toml.read_text()
               if '[patch.crates-io]' not in ws_txt:
                   ws_txt += f'\n[patch.crates-io]\napple-codesign = {{ path = "{local_crates["apple-codesign"]}" }}\n'
                   ws_toml.write_text(ws_txt)
+
+          # 6. Fix Apple GSA HTTP 503: switch all Anisette URLs to new.ani.sidestore.io & Mac OS X;
+          old_anisette_urls = [
+              'https://ani.sidestore.io',
+              'https://ani.v3.sidestore.io',
+              'https://ani.f00.sh',
+              'https://mac-ani.jkcoxson.com',
+              'https://anisette.nabzclan.vip',
+          ]
+          for base in [pathlib.Path('rust'), pathlib.Path('app/src'), impactor_root]:
+              for ext in ('*.rs', '*.kt'):
+                  for f in base.rglob(ext):
+                      txt = f.read_text(errors='ignore')
+                      orig = txt
+                      if 'macOS;' in txt:
+                          txt = txt.replace('macOS;', 'Mac OS X;')
+                      for old_u in old_anisette_urls:
+                          if old_u in txt:
+                              txt = txt.replace(old_u, 'https://new.ani.sidestore.io')
+                      if txt != orig:
+                          f.write_text(txt)
           PY
           python3 patch.py
           rm -f rust/Cargo.lock
@@ -85,11 +120,16 @@ jobs:
           cat > app/src/main/java/com/darkshadow/sideloadatv/IphoneScreen.kt <<'KT'
           package com.darkshadow.sideloadatv
 
+          import android.content.ClipData
+          import android.content.ClipboardManager
+          import android.content.Context
           import android.net.Uri
           import androidx.activity.compose.rememberLauncherForActivityResult
           import androidx.activity.result.contract.ActivityResultContracts.CreateDocument
           import androidx.activity.result.contract.ActivityResultContracts.OpenDocument
           import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.rememberScrollState
+          import androidx.compose.foundation.verticalScroll
           import androidx.compose.material3.*
           import androidx.compose.runtime.*
           import androidx.compose.ui.Modifier
@@ -104,39 +144,88 @@ jobs:
           @Composable
           fun IphoneScreen(identity: AppleIdentity?, onAccount: () -> Unit) {
               val context = LocalContext.current
+              val prefs = remember { context.getSharedPreferences("iphone_signer_prefs", Context.MODE_PRIVATE) }
               val scope = rememberCoroutineScope()
-              var udid by remember { mutableStateOf("") }
-              var status by remember { mutableStateOf("Войдите в Apple ID и введите UDID вашего iPhone.") }
-              var signed by remember { mutableStateOf<String?>(null) }
+              val scrollState = rememberScrollState()
+
+              var udid by remember { mutableStateOf(prefs.getString("saved_udid", "") ?: "") }
+              var status by remember { mutableStateOf("Шаг 1: Войдите в Apple ID и укажите UDID вашего iPhone.") }
+              var isError by remember { mutableStateOf(false) }
+              var signedPath by remember { mutableStateOf<String?>(null) }
               var busy by remember { mutableStateOf(false) }
 
-              val save = rememberLauncherForActivityResult(CreateDocument("application/octet-stream")) { uri: Uri? ->
-                  val path = signed
-                  if (uri != null && path != null) scope.launch(Dispatchers.IO) {
-                      status = runCatching {
-                          context.contentResolver.openOutputStream(uri)!!.use { out ->
-                              File(path).inputStream().use { it.copyTo(out) }
+              fun updateUdid(newVal: String) {
+                  val clean = newVal.trim()
+                  udid = clean
+                  prefs.edit().putString("saved_udid", clean).apply()
+              }
+
+              val pickPairing = rememberLauncherForActivityResult(OpenDocument()) { uri: Uri? ->
+                  if (uri != null) scope.launch(Dispatchers.IO) {
+                      runCatching {
+                          val text = context.contentResolver.openInputStream(uri)!!.bufferedReader().use { it.readText() }
+                          val match = Regex("<key>UDID</key>\\s*<string>([^<]+)</string>").find(text)
+                          if (match != null) {
+                              val found = match.groupValues[1].trim()
+                              withContext(Dispatchers.Main) {
+                                  updateUdid(found)
+                                  isError = false
+                                  status = "UDID успешно извлечён из Pairing-файла."
+                              }
+                          } else {
+                              withContext(Dispatchers.Main) {
+                                  isError = true
+                                  status = "Не удалось найти ключ UDID в выбранном файле."
+                              }
                           }
-                          "Готово! Установите сохранённый signed.ipa через PairingOTG (кнопка 3)."
-                      }.getOrElse { "Ошибка сохранения: ${it.message}" }
+                      }.onFailure {
+                          withContext(Dispatchers.Main) {
+                              isError = true
+                              status = "Ошибка чтения файла: ${it.message}"
+                          }
+                      }
                   }
               }
 
-              val pick = rememberLauncherForActivityResult(OpenDocument()) { uri: Uri? ->
+              val saveIpa = rememberLauncherForActivityResult(CreateDocument("application/octet-stream")) { uri: Uri? ->
+                  val path = signedPath
+                  if (uri != null && path != null) scope.launch(Dispatchers.IO) {
+                      runCatching {
+                          context.contentResolver.openOutputStream(uri)!!.use { out ->
+                              File(path).inputStream().use { it.copyTo(out) }
+                          }
+                          File(path).delete()
+                          withContext(Dispatchers.Main) {
+                              isError = false
+                              status = "Готово! Файл сохранён. Установите его через PairingOTG (кнопка 3)."
+                          }
+                      }.onFailure {
+                          withContext(Dispatchers.Main) {
+                              isError = true
+                              status = "Ошибка сохранения: ${it.message}"
+                          }
+                      }
+                  }
+              }
+
+              val pickIpa = rememberLauncherForActivityResult(OpenDocument()) { uri: Uri? ->
                   val account = identity
                   if (uri != null && account != null) scope.launch {
                       busy = true
-                      signed = null
-                      status = "Подписываю IPA, подождите 10–30 секунд..."
+                      isError = false
+                      signedPath = null
+                      status = "Копирую и подписываю IPA, подождите 10–40 секунд..."
                       try {
-                          signed = withContext(Dispatchers.IO) {
+                          signedPath = withContext(Dispatchers.IO) {
                               val input = File(context.cacheDir, "input.ipa")
+                              if (input.exists()) input.delete()
                               context.contentResolver.openInputStream(uri)!!.use { i ->
                                   input.outputStream().use { i.copyTo(it) }
                               }
                               val session = account.buildSigningSession(context.filesDir.absolutePath)
-                              val team = session.listTeams().first()
-                              session.signIpa(
+                              val teams = session.listTeams()
+                              val team = teams.firstOrNull() ?: error("Не найдено команд разработчика для этого Apple ID")
+                              val outPath = session.signIpa(
                                   input.absolutePath,
                                   team.id,
                                   udid.trim(),
@@ -144,10 +233,13 @@ jobs:
                                   context.filesDir.absolutePath,
                                   context.cacheDir.absolutePath
                               )
+                              input.delete()
+                              outPath
                           }
-                          status = "Подписано успешно! Нажмите «4. Сохранить»."
+                          status = "Подписано успешно! Нажмите «4. Сохранить signed.ipa»."
                       } catch (e: Exception) {
-                          status = "Ошибка подписи: ${e.message}"
+                          isError = true
+                          status = "Ошибка подписи: ${e.message ?: e.toString()}"
                       } finally {
                           busy = false
                       }
@@ -158,40 +250,87 @@ jobs:
                   Modifier
                       .fillMaxSize()
                       .safeDrawingPadding()
+                      .verticalScroll(scrollState)
                       .padding(16.dp),
                   verticalArrangement = Arrangement.spacedBy(12.dp)
               ) {
+                  Text("iPhone IPA Signer", style = MaterialTheme.typography.headlineSmall)
+
                   Button(
                       onClick = onAccount,
                       modifier = Modifier.fillMaxWidth()
                   ) {
-                      Text(if (identity == null) "1. Войти в Apple ID" else "Аккаунт Apple ID (подключён)")
+                      Text(if (identity == null) "1. Войти в Apple ID" else "1. Аккаунт Apple ID (подключён)")
                   }
+
                   OutlinedTextField(
                       value = udid,
-                      onValueChange = { udid = it },
+                      onValueChange = { updateUdid(it) },
                       label = { Text("2. UDID iPhone") },
                       singleLine = true,
                       modifier = Modifier.fillMaxWidth()
                   )
+
+                  Row(
+                      modifier = Modifier.fillMaxWidth(),
+                      horizontalArrangement = Arrangement.spacedBy(8.dp)
+                  ) {
+                      OutlinedButton(
+                          onClick = { pickPairing.launch(arrayOf("*/*")) },
+                          modifier = Modifier.weight(1f)
+                      ) {
+                          Text("Из Pairing-файла")
+                      }
+                      OutlinedButton(
+                          onClick = {
+                              val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                              val clip = cm.primaryClip?.getItemAt(0)?.text?.toString()
+                              if (!clip.isNullOrBlank()) updateUdid(clip)
+                          },
+                          modifier = Modifier.weight(1f)
+                      ) {
+                          Text("Вставить UDID")
+                      }
+                  }
+
                   Button(
                       enabled = !busy && identity != null && udid.isNotBlank(),
-                      onClick = { pick.launch(arrayOf("*/*")) },
+                      onClick = { pickIpa.launch(arrayOf("*/*")) },
                       modifier = Modifier.fillMaxWidth()
                   ) {
                       Text("3. Выбрать и подписать IPA")
                   }
+
                   Button(
-                      enabled = !busy && signed != null,
-                      onClick = { save.launch("signed.ipa") },
+                      enabled = !busy && signedPath != null,
+                      onClick = { saveIpa.launch("signed.ipa") },
                       modifier = Modifier.fillMaxWidth()
                   ) {
                       Text("4. Сохранить signed.ipa")
                   }
+
                   if (busy) {
                       LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                   }
-                  Text(status)
+
+                  Card(modifier = Modifier.fillMaxWidth()) {
+                      Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                          Text(
+                              text = status,
+                              color = if (isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
+                          )
+                          if (isError) {
+                              OutlinedButton(
+                                  onClick = {
+                                      val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                      cm.setPrimaryClip(ClipData.newPlainText("error", status))
+                                  }
+                              ) {
+                                  Text("Скопировать ошибку")
+                              }
+                          }
+                      }
+                  }
               }
           }
           KT
