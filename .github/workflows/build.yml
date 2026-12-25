@@ -15,7 +15,7 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Adapt for iPhone, Android 13 & fix all dependencies
+      - name: Adapt for iPhone, Android 13, multi-server & Mac OS X patch
         run: |
           cd app-src
           cat > patch.py <<'PY'
@@ -38,7 +38,17 @@ jobs:
           edit(m, 'import com.darkshadow.sideloadatv.discovery.DevicesScreen', '''import com.darkshadow.sideloadatv.discovery.DevicesScreen
           import com.darkshadow.sideloadatv.IphoneScreen''')
 
-          # 2. Android 13+ (API 33) and older Android (API 26+) phone compatibility
+          # 2. Show active Anisette server on Apple ID Login screen
+          for kt in pathlib.Path('app/src').rglob('*.kt'):
+              txt = kt.read_text(errors='ignore')
+              if '"Apple ID Login"' in txt and 'ANISETTE_URL' not in txt:
+                  txt = txt.replace(
+                      'Text("Apple ID Login"',
+                      'Text("Server: " + (android.system.Os.getenv("ANISETTE_URL") ?: "https://mac-ani.jkcoxson.com")); Text("Apple ID Login"'
+                  )
+                  kt.write_text(txt)
+
+          # 3. Android 13+ (API 33) and older Android (API 26+) phone compatibility
           for gradle_file in pathlib.Path('app').glob('build.gradle*'):
               g = gradle_file.read_text()
               g = re.sub(r'minSdk\s*=?\s*\d+', 'minSdk = 26', g)
@@ -47,12 +57,10 @@ jobs:
           manifest = pathlib.Path('app/src/main/AndroidManifest.xml')
           if manifest.exists():
               mf = manifest.read_text()
-              mf = mf.replace('android:name="android.software.leanback"\n        android:required="true"',
-                              'android:name="android.software.leanback"\n        android:required="false"')
               mf = re.sub(r'(android\.software\.leanback[^>]*android:required=)"true"', r'\1"false"', mf)
               manifest.write_text(mf)
 
-          # 3. Index local crates inside /tmp/impactor-src (outside app-src/rust workspace)
+          # 4. Index local crates inside /tmp/impactor-src (outside app-src/rust workspace)
           impactor_root = pathlib.Path('/tmp/impactor-src')
           local_crates = {}
           for toml in impactor_root.rglob('Cargo.toml'):
@@ -70,7 +78,7 @@ jobs:
           }
           print("Resolved local crates:", repo_map)
 
-          # 4. Replace all dead PlumeImpactor git URLs with local paths
+          # 5. Replace all dead PlumeImpactor git URLs with local paths
           for p in pathlib.Path('rust').rglob('Cargo.toml'):
               s = p.read_text()
               orig = s
@@ -85,7 +93,7 @@ jobs:
               if s != orig:
                   p.write_text(s)
 
-          # 5. Ensure crates.io apple-codesign also uses the patched local crate
+          # 6. Ensure crates.io apple-codesign also uses the patched local crate
           if local_crates.get('apple-codesign'):
               ws_toml = pathlib.Path('rust/Cargo.toml')
               ws_txt = ws_toml.read_text()
@@ -93,24 +101,51 @@ jobs:
                   ws_txt += f'\n[patch.crates-io]\napple-codesign = {{ path = "{local_crates["apple-codesign"]}" }}\n'
                   ws_toml.write_text(ws_txt)
 
-          # 6. Fix Apple GSA HTTP 503: switch all Anisette URLs to new.ani.sidestore.io & Mac OS X;
+          # 7. Dynamic ANISETTE_URL env support + extended Mac OS X; replacements
           old_anisette_urls = [
               'https://ani.sidestore.io',
               'https://ani.v3.sidestore.io',
+              'https://new.ani.sidestore.io',
               'https://ani.f00.sh',
-              'https://mac-ani.jkcoxson.com',
               'https://anisette.nabzclan.vip',
+              'https://mac-ani.jkcoxson.com',
           ]
           for base in [pathlib.Path('rust'), pathlib.Path('app/src'), impactor_root]:
               for ext in ('*.rs', '*.kt'):
                   for f in base.rglob(ext):
                       txt = f.read_text(errors='ignore')
                       orig = txt
-                      if 'macOS;' in txt:
-                          txt = txt.replace('macOS;', 'Mac OS X;')
-                      for old_u in old_anisette_urls:
-                          if old_u in txt:
-                              txt = txt.replace(old_u, 'https://new.ani.sidestore.io')
+                      for bad in ('macOS;', 'MacOS;', 'macos;'):
+                          if bad in txt:
+                              txt = txt.replace(bad, 'Mac OS X;')
+                      if 'Ok(info.client_info)' in txt:
+                          txt = txt.replace(
+                              'Ok(info.client_info)',
+                              'Ok(info.client_info.replace("macOS;", "Mac OS X;").replace("MacOS;", "Mac OS X;").replace("macos;", "Mac OS X;"))'
+                          )
+                      if f.suffix == '.rs':
+                          new_lines = []
+                          for line in txt.splitlines(keepends=True):
+                              stripped = line.lstrip()
+                              is_const = stripped.startswith(('const ', 'pub const ', 'static ', 'pub static '))
+                              for old_u in old_anisette_urls:
+                                  if f'"{old_u}"' in line:
+                                      if is_const:
+                                          line = line.replace(f'"{old_u}"', '"https://mac-ani.jkcoxson.com"')
+                                      else:
+                                          line = line.replace(
+                                              f'"{old_u}"',
+                                              'std::env::var("ANISETTE_URL").unwrap_or_else(|_| "https://mac-ani.jkcoxson.com".to_string()).as_str()'
+                                          )
+                              new_lines.append(line)
+                          txt = ''.join(new_lines)
+                      elif f.suffix == '.kt':
+                          for old_u in old_anisette_urls:
+                              if f'"{old_u}"' in txt:
+                                  txt = txt.replace(
+                                      f'"{old_u}"',
+                                      '(android.system.Os.getenv("ANISETTE_URL") ?: "https://mac-ani.jkcoxson.com")'
+                                  )
                       if txt != orig:
                           f.write_text(txt)
           PY
@@ -124,6 +159,7 @@ jobs:
           import android.content.ClipboardManager
           import android.content.Context
           import android.net.Uri
+          import android.system.Os
           import androidx.activity.compose.rememberLauncherForActivityResult
           import androidx.activity.result.contract.ActivityResultContracts.CreateDocument
           import androidx.activity.result.contract.ActivityResultContracts.OpenDocument
@@ -148,11 +184,33 @@ jobs:
               val scope = rememberCoroutineScope()
               val scrollState = rememberScrollState()
 
+              val presetServers = listOf(
+                  "jkcoxson" to "https://mac-ani.jkcoxson.com",
+                  "new.ani" to "https://new.ani.sidestore.io",
+                  "ani.side" to "https://ani.sidestore.io",
+                  "ani.v3" to "https://ani.v3.sidestore.io",
+                  "f00.sh" to "https://ani.f00.sh"
+              )
+
+              var anisetteUrl by remember {
+                  val saved = prefs.getString("anisette_url", "https://mac-ani.jkcoxson.com") ?: "https://mac-ani.jkcoxson.com"
+                  runCatching { Os.setenv("ANISETTE_URL", saved, true) }
+                  mutableStateOf(saved)
+              }
               var udid by remember { mutableStateOf(prefs.getString("saved_udid", "") ?: "") }
-              var status by remember { mutableStateOf("Шаг 1: Войдите в Apple ID и укажите UDID вашего iPhone.") }
+              var status by remember { mutableStateOf("Выберите Anisette-сервер, войдите в Apple ID и укажите UDID.") }
               var isError by remember { mutableStateOf(false) }
               var signedPath by remember { mutableStateOf<String?>(null) }
               var busy by remember { mutableStateOf(false) }
+
+              fun updateServer(newUrl: String) {
+                  val clean = newUrl.trim()
+                  anisetteUrl = clean
+                  prefs.edit().putString("anisette_url", clean).apply()
+                  runCatching { Os.setenv("ANISETTE_URL", clean, true) }
+                  isError = false
+                  status = "Активный сервер: $clean"
+              }
 
               fun updateUdid(newVal: String) {
                   val clean = newVal.trim()
@@ -214,7 +272,7 @@ jobs:
                       busy = true
                       isError = false
                       signedPath = null
-                      status = "Копирую и подписываю IPA, подождите 10–40 секунд..."
+                      status = "Подписываю IPA через $anisetteUrl, подождите 10–40 секунд..."
                       try {
                           signedPath = withContext(Dispatchers.IO) {
                               val input = File(context.cacheDir, "input.ipa")
@@ -252,12 +310,53 @@ jobs:
                       .safeDrawingPadding()
                       .verticalScroll(scrollState)
                       .padding(16.dp),
-                  verticalArrangement = Arrangement.spacedBy(12.dp)
+                  verticalArrangement = Arrangement.spacedBy(10.dp)
               ) {
                   Text("iPhone IPA Signer", style = MaterialTheme.typography.headlineSmall)
 
+                  OutlinedTextField(
+                      value = anisetteUrl,
+                      onValueChange = { updateServer(it) },
+                      label = { Text("Сервер Anisette") },
+                      singleLine = true,
+                      modifier = Modifier.fillMaxWidth()
+                  )
+
+                  Row(
+                      modifier = Modifier.fillMaxWidth(),
+                      horizontalArrangement = Arrangement.spacedBy(6.dp)
+                  ) {
+                      presetServers.take(3).forEach { (label, url) ->
+                          OutlinedButton(
+                              onClick = { updateServer(url) },
+                              modifier = Modifier.weight(1f),
+                              contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp)
+                          ) {
+                              Text(label, maxLines = 1)
+                          }
+                      }
+                  }
+
+                  Row(
+                      modifier = Modifier.fillMaxWidth(),
+                      horizontalArrangement = Arrangement.spacedBy(6.dp)
+                  ) {
+                      presetServers.drop(3).forEach { (label, url) ->
+                          OutlinedButton(
+                              onClick = { updateServer(url) },
+                              modifier = Modifier.weight(1f),
+                              contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp)
+                          ) {
+                              Text(label, maxLines = 1)
+                          }
+                      }
+                  }
+
                   Button(
-                      onClick = onAccount,
+                      onClick = {
+                          runCatching { Os.setenv("ANISETTE_URL", anisetteUrl.trim(), true) }
+                          onAccount()
+                      },
                       modifier = Modifier.fillMaxWidth()
                   ) {
                       Text(if (identity == null) "1. Войти в Apple ID" else "1. Аккаунт Apple ID (подключён)")
