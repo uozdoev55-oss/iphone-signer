@@ -1,0 +1,117 @@
+name: Build iPhone signer
+on: workflow_dispatch
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Get sideloadATV (pinned version)
+        run: |
+          git clone https://github.com/thangaraj26/sideloadATV app-src
+          git -C app-src checkout 689cce1317884ef28dc30d6db37dda6c45017988
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - name: Adapt for iPhone
+        run: |
+          cd app-src
+          cat > patch.py <<'PY'
+          root = 'app/src/main/java/com/darkshadow/sideloadatv/'
+          def edit(f, a, b):
+              s = open(f).read()
+              assert a in s, (f, a)
+              open(f, 'w').write(s.replace(a, b))
+          # request iOS profiles instead of tvOS
+          edit('rust/ffi/src/signing.rs', 'Some(DeviceType::Tvos)', 'None')
+          m = root + 'MainActivity.kt'
+          edit(m, 'startDestination = "devices"', 'startDestination = "iphone"')
+          edit(m, 'composable("account") {', '''composable("iphone") {
+                      IphoneScreen(identity) { navController.navigate("account") }
+                  }
+                  composable("account") {''')
+          edit(m, 'import com.darkshadow.sideloadatv.discovery.DevicesScreen', '''import com.darkshadow.sideloadatv.discovery.DevicesScreen
+          import com.darkshadow.sideloadatv.IphoneScreen''')
+          PY
+          python3 patch.py
+          cat > app/src/main/java/com/darkshadow/sideloadatv/IphoneScreen.kt <<'KT'
+          package com.darkshadow.sideloadatv
+
+          import android.net.Uri
+          import androidx.activity.compose.rememberLauncherForActivityResult
+          import androidx.activity.result.contract.ActivityResultContracts.CreateDocument
+          import androidx.activity.result.contract.ActivityResultContracts.OpenDocument
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.unit.dp
+          import com.darkshadow.sideloadatv.auth.AppleIdentity
+          import java.io.File
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.launch
+          import kotlinx.coroutines.withContext
+
+          @Composable
+          fun IphoneScreen(identity: AppleIdentity?, onAccount: () -> Unit) {
+              val context = LocalContext.current
+              val scope = rememberCoroutineScope()
+              var udid by remember { mutableStateOf("") }
+              var status by remember { mutableStateOf("") }
+              var signed by remember { mutableStateOf<String?>(null) }
+              var busy by remember { mutableStateOf(false) }
+
+              val save = rememberLauncherForActivityResult(CreateDocument("application/octet-stream")) { uri: Uri? ->
+                  val path = signed
+                  if (uri != null && path != null) scope.launch(Dispatchers.IO) {
+                      status = runCatching {
+                          context.contentResolver.openOutputStream(uri)!!.use { out -> File(path).inputStream().use { it.copyTo(out) } }
+                          "Сохранено. Установите этот файл через PairingOTG, кнопка 3."
+                      }.getOrElse { "Ошибка: ${it.message}" }
+                  }
+              }
+              val pick = rememberLauncherForActivityResult(OpenDocument()) { uri: Uri? ->
+                  val account = identity
+                  if (uri != null && account != null) scope.launch {
+                      busy = true
+                      signed = null
+                      status = "Подписываю, подождите..."
+                      try {
+                          signed = withContext(Dispatchers.IO) {
+                              val input = File(context.cacheDir, "input.ipa")
+                              context.contentResolver.openInputStream(uri)!!.use { i -> input.outputStream().use { i.copyTo(it) } }
+                              val session = account.buildSigningSession(context.filesDir.absolutePath)
+                              val team = session.listTeams().first()
+                              session.signIpa(input.absolutePath, team.id, udid.trim(), "iPhone",
+                                  context.filesDir.absolutePath, context.cacheDir.absolutePath)
+                          }
+                          status = "Подписано. Сохраните файл."
+                      } catch (e: Exception) {
+                          status = "Ошибка: ${e.message}"
+                      }
+                      busy = false
+                  }
+              }
+
+              Column(Modifier.fillMaxSize().safeDrawingPadding().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                  Button(onClick = onAccount) { Text(if (identity == null) "1. Войти в Apple ID" else "Аккаунт Apple ID") }
+                  OutlinedTextField(udid, { udid = it }, label = { Text("2. UDID iPhone") }, modifier = Modifier.fillMaxWidth())
+                  Button(enabled = !busy && identity != null && udid.isNotBlank(), onClick = { pick.launch(arrayOf("*/*")) }) {
+                      Text("3. Выбрать и подписать IPA")
+                  }
+                  Button(enabled = !busy && signed != null, onClick = { save.launch("signed.ipa") }) { Text("4. Сохранить") }
+                  Text(status)
+              }
+          }
+          KT
+      - uses: dtolnay/rust-toolchain@stable
+        with: { targets: aarch64-linux-android }
+      - name: Build native library
+        run: |
+          cargo install cargo-ndk
+          cd app-src/rust
+          cargo ndk -t arm64-v8a -o ../app/src/main/jniLibs build --release -p sideloadatv-ffi
+      - name: Build APK
+        run: cd app-src && chmod +x gradlew && ./gradlew assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: iphone-signer
+          path: app-src/app/build/outputs/apk/debug/*.apk
