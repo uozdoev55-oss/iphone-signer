@@ -36,8 +36,9 @@ jobs:
               orig = s
               if 'plume-apple-platform-rs' in s:
                   s = re.sub(r'apple-codesign\s*=\s*\{[^}]*plume-apple-platform-rs[^}]*\}', 'apple-codesign = "0.29"', s)
-              if 'PlumeImpactor/omnisette' in s:
+              if 'PlumeImpactor/omnisette' in s or 'PlumeImpactor/decompress' in s:
                   s = s.replace('https://github.com/PlumeImpactor/omnisette', 'https://github.com/claration/impactor')
+                  s = s.replace('https://github.com/PlumeImpactor/decompress', 'https://github.com/claration/impactor')
                   s = re.sub(r',\s*rev\s*=\s*"[^"]*"', '', s)
               if s != orig:
                   p.write_text(s)
