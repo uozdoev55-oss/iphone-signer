@@ -115,7 +115,7 @@ jobs:
                   for f in base.rglob(ext):
                       txt = f.read_text(errors='ignore')
                       orig = txt
-                      for bad in ('macOS;', 'MacOS;', 'macos;'):
+                      for bad in ('macOS;', 'MacOS;'):
                           if bad in txt:
                               txt = txt.replace(bad, 'Mac OS X;')
                       if 'Ok(info.client_info)' in txt:
