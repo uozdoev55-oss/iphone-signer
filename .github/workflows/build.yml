@@ -30,11 +30,16 @@ jobs:
                   composable("account") {''')
           edit(m, 'import com.darkshadow.sideloadatv.discovery.DevicesScreen', '''import com.darkshadow.sideloadatv.discovery.DevicesScreen
           import com.darkshadow.sideloadatv.IphoneScreen''')
-          # replace dead plume-apple-platform-rs git repo with crates.io apple-codesign
+          # replace dead PlumeImpactor git repos
           for p in pathlib.Path('rust').rglob('Cargo.toml'):
               s = p.read_text()
+              orig = s
               if 'plume-apple-platform-rs' in s:
                   s = re.sub(r'apple-codesign\s*=\s*\{[^}]*plume-apple-platform-rs[^}]*\}', 'apple-codesign = "0.29"', s)
+              if 'PlumeImpactor/omnisette' in s:
+                  s = s.replace('https://github.com/PlumeImpactor/omnisette', 'https://github.com/Dadoum/omnisette')
+                  s = re.sub(r',\s*rev\s*=\s*"c066ac2[^"]*"', '', s)
+              if s != orig:
                   p.write_text(s)
           PY
           python3 patch.py
