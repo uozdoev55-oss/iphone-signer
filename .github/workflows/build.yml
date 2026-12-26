@@ -15,7 +15,7 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Create deterministic debug keystore (keeps Apple ID login on future updates)
+      - name: Create deterministic debug keystore
         run: |
           mkdir -p ~/.android
           rm -f ~/.android/debug.keystore
@@ -29,7 +29,7 @@ jobs:
             -validity 10000 \
             -dname "CN=iPhoneSigner,O=Android,C=US"
 
-      - name: Adapt for iPhone, Android 13+, gzip fix, Apple patches & AI Auto-Doctor v3
+      - name: Adapt for iPhone, Android 13+, gzip fix, Apple patches & AI Auto-Doctor v4
         run: |
           cd app-src
           cat > patch.py <<'PY'
@@ -64,7 +64,7 @@ jobs:
               mf = re.sub(r'(android\.software\.leanback[^>]*android:required=)"true"', r'\1"false"', mf)
               manifest.write_text(mf)
 
-          # 3. Index local crates inside /tmp/impactor-src (outside app-src/rust workspace)
+          # 3. Index local crates inside /tmp/impactor-src
           impactor_root = pathlib.Path('/tmp/impactor-src')
           local_crates = {}
           for toml in impactor_root.rglob('Cargo.toml'):
@@ -82,7 +82,7 @@ jobs:
           }
           print("Resolved local crates:", repo_map)
 
-          # 4. Replace all dead PlumeImpactor git URLs with local paths
+          # 4. Replace dead PlumeImpactor git URLs with local paths
           for p in pathlib.Path('rust').rglob('Cargo.toml'):
               s = p.read_text()
               orig = s
@@ -97,7 +97,7 @@ jobs:
               if s != orig:
                   p.write_text(s)
 
-          # 5. Ensure crates.io apple-codesign also uses the patched local crate
+          # 5. Patch crates.io apple-codesign to local crate
           if local_crates.get('apple-codesign'):
               ws_toml = pathlib.Path('rust/Cargo.toml')
               ws_txt = ws_toml.read_text()
@@ -105,7 +105,7 @@ jobs:
                   ws_txt += f'\n[patch.crates-io]\napple-codesign = {{ path = "{local_crates["apple-codesign"]}" }}\n'
                   ws_toml.write_text(ws_txt)
 
-          # 5.5. Enable gzip & deflate decompression in reqwest (fixes InvalidUtf8AsciiStream on Developer Portal)
+          # 5.5. Enable gzip & deflate in reqwest (fixes InvalidUtf8AsciiStream)
           for toml in list(pathlib.Path('rust').rglob('Cargo.toml')) + list(impactor_root.rglob('Cargo.toml')):
               t = toml.read_text(errors='ignore')
               if 'reqwest' in t and '"gzip"' not in t:
@@ -139,7 +139,7 @@ jobs:
                       orig = txt
                       is_gsa_file = ('gsa.apple.com' in txt or 'GsService2' in txt) and ('developerservices2.apple.com' not in txt)
 
-                      # Global patch 1: macOS; -> Mac OS X; & client_info Xcode -> akd (fixes -29004)
+                      # Global patch 1: macOS; -> Mac OS X; & client_info Xcode -> akd
                       for bad in ('macOS;', 'MacOS;'):
                           if bad in txt:
                               txt = txt.replace(bad, 'Mac OS X;')
@@ -255,6 +255,16 @@ jobs:
                       advice = "Сервер Apple отклонил запрос с этого IP/сервера. Нажмите «Исправить автоматически» для смены сервера; если не поможет — смените страну в VPN.",
                       actionType = "AUTO_FIX_LOGIN"
                   )
+                  lower.contains("22406") || lower.contains("22411") || lower.contains("password") -> AiDiagnosis(
+                      title = "ИИ: Неверный пароль или код 2FA",
+                      advice = "Проверьте правильность пароля Apple ID и 6-значного кода подтверждения, затем повторите вход.",
+                      actionType = "CLEAR_CACHE"
+                  )
+                  lower.contains("enospc") || lower.contains("no space") || lower.contains("места") -> AiDiagnosis(
+                      title = "ИИ: Недостаточно памяти на телефоне",
+                      advice = "Для распаковки и подписи IPA требуется минимум 1.5–2 ГБ свободного места. Освободите память и повторите попытку.",
+                      actionType = "CLEAR_CACHE"
+                  )
                   lower.contains("request error") || lower.contains("timeout") || lower.contains("connect") -> AiDiagnosis(
                       title = "ИИ: Сервер недоступен (Сеть/VPN)",
                       advice = "Текущий Anisette-сервер не отвечает с вашей сети. Нажмите «Исправить автоматически», чтобы переключиться на доступный сервер.",
@@ -267,7 +277,7 @@ jobs:
                   )
                   lower.contains("explicit panic") -> AiDiagnosis(
                       title = "ИИ: Сбой распаковки/подписи IPA",
-                      advice = "Обычно возникает из-за повреждённого .ipa, нехватки памяти (нужно от 2 ГБ) или сложных расширений внутри IPA. Проверьте свободное место или попробуйте другой .ipa.",
+                      advice = "Обычно возникает из-за повреждённого .ipa, нехватки памяти или сложных расширений внутри IPA. Проверьте свободное место или попробуйте другой .ipa.",
                       actionType = "CLEAR_CACHE"
                   )
                   lower.contains("команд") || lower.contains("team") -> AiDiagnosis(
@@ -520,11 +530,15 @@ jobs:
                       isError = false
                       aiDiagnosis = null
                       signedPath = null
-                      status = "Проверяю и копирую IPA..."
+                      status = "Проверяю память и копирую IPA..."
                       addLog("Начата подпись IPA (сервер: $anisetteUrl)")
+                      val input = File(context.cacheDir, "input.ipa")
                       try {
                           signedPath = withContext(Dispatchers.IO) {
-                              val input = File(context.cacheDir, "input.ipa")
+                              val freeMb = context.cacheDir.usableSpace / (1024L * 1024L)
+                              if (freeMb < 400L) {
+                                  error("Мало свободного места ($freeMb МБ). Освободите минимум 1 ГБ.")
+                              }
                               if (input.exists()) input.delete()
                               context.contentResolver.openInputStream(uri)!!.use { i ->
                                   input.outputStream().use { i.copyTo(it) }
@@ -533,17 +547,16 @@ jobs:
                               val header = ByteArray(2)
                               val readBytes = input.inputStream().use { it.read(header) }
                               if (readBytes < 2 || header[0] != 0x50.toByte() || header[1] != 0x4B.toByte()) {
-                                  input.delete()
                                   error("Выбранный файл не является корректным IPA/ZIP архивом ($sizeMb МБ)")
                               }
                               withContext(Dispatchers.Main) {
                                   status = "Подписываю IPA ($sizeMb МБ) через $anisetteUrl..."
-                                  addLog("IPA проверен ($sizeMb МБ), запуск подписи...")
+                                  addLog("IPA проверен ($sizeMb МБ, свободно ${freeMb} МБ), подпись...")
                               }
                               val session = account.buildSigningSession(context.filesDir.absolutePath)
                               val teams = session.listTeams()
                               val team = teams.firstOrNull() ?: error("Не найдено команд разработчика для Apple ID")
-                              val outPath = session.signIpa(
+                              session.signIpa(
                                   input.absolutePath,
                                   team.id,
                                   udid.trim(),
@@ -551,8 +564,6 @@ jobs:
                                   context.filesDir.absolutePath,
                                   context.cacheDir.absolutePath
                               )
-                              input.delete()
-                              outPath
                           }
                           status = "Подписано успешно! Нажмите «Сохранить signed.ipa»."
                           addLog("Подпись завершена успешно")
@@ -563,6 +574,7 @@ jobs:
                           aiDiagnosis = analyzeErrorWithAi(errMsg)
                           addLog("ОШИБКА подписи: $errMsg")
                       } finally {
+                          if (input.exists()) input.delete()
                           busy = false
                       }
                   }
@@ -889,4 +901,3 @@ jobs:
         with:
           name: iphone-signer
           path: app-src/app/build/outputs/apk/debug/*.apk
-ц
