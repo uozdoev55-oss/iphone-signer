@@ -15,21 +15,27 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Create deterministic debug keystore
+      - uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: debug-keystore-v2
+
+      - name: Ensure debug keystore exists
         run: |
           mkdir -p ~/.android
-          rm -f ~/.android/debug.keystore
-          keytool -genkeypair -v \
-            -keystore ~/.android/debug.keystore \
-            -storepass android \
-            -alias androiddebugkey \
-            -keypass android \
-            -keyalg RSA \
-            -keysize 2048 \
-            -validity 10000 \
-            -dname "CN=iPhoneSigner,O=Android,C=US"
+          if [ ! -f ~/.android/debug.keystore ]; then
+            keytool -genkeypair -v \
+              -keystore ~/.android/debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=iPhoneSigner,O=Android,C=US"
+          fi
 
-      - name: Adapt for iPhone, Android 13+, gzip fix, Apple patches & AI Auto-Doctor v4
+      - name: Adapt for iPhone, -29004 auto-retry, gzip fix & AI Auto-Doctor
         run: |
           cd app-src
           cat > patch.py <<'PY'
@@ -51,6 +57,46 @@ jobs:
                   composable("account") {''')
           edit(m, 'import com.darkshadow.sideloadatv.discovery.DevicesScreen', '''import com.darkshadow.sideloadatv.discovery.DevicesScreen
           import com.darkshadow.sideloadatv.IphoneScreen''')
+
+          # 1.5. Auto-retry on -29004 in auth.rs (resets state.plist & adi.pb up to 5 times)
+          a = 'rust/ffi/src/auth.rs'
+          src = open(a).read()
+          start = src.index('if guard.account.is_none() {')
+          line = 'let core_state = guard.account_mut()?.login_email_pass(&username, &password).await?;'
+          end = src.index(line) + len(line)
+          retry = '''let mut attempt = 0;
+                  let core_state = loop {
+                      if guard.account.is_none() {
+                          let config = AnisetteConfiguration::new().set_configuration_path(data_dir.clone().into());
+                          guard.account = Some(Account::new(config).await?);
+                      }
+                      match guard.account_mut()?.login_email_pass(&username, &password).await {
+                          Ok(state) => break state,
+                          Err(e) => {
+                              let text = e.to_string();
+                              if attempt < 5 && text.contains("-29004") {
+                                  attempt += 1;
+                                  guard.account = None;
+                                  let dir = std::path::Path::new(&data_dir);
+                                  let _ = std::fs::remove_file(dir.join("state.plist"));
+                                  let _ = std::fs::remove_file(dir.join("adi.pb"));
+                                  std::thread::sleep(std::time::Duration::from_secs(3));
+                                  continue;
+                              }
+                              let hint = if text.contains("-29004") {
+                                  "Apple отклонила все 5 попыток (-29004). Смените сервер во вкладке «Серверы» или страну VPN."
+                              } else if text.contains("-22406") {
+                                  "Неверный Apple ID или пароль."
+                              } else if text.contains("503") {
+                                  "Apple временно ограничила вход (503). Смените сервер или страну VPN."
+                              } else {
+                                  "Не удалось войти."
+                              };
+                              return Err(GsError::Message(format!("{hint}\\n{text}")));
+                          }
+                      }
+                  };'''
+          open(a, 'w').write(src[:start] + retry + src[end:])
 
           # 2. Android 13+ (API 33) and older Android (API 26+) phone compatibility
           for gradle_file in pathlib.Path('app').glob('build.gradle*'):
@@ -139,7 +185,6 @@ jobs:
                       orig = txt
                       is_gsa_file = ('gsa.apple.com' in txt or 'GsService2' in txt) and ('developerservices2.apple.com' not in txt)
 
-                      # Global patch 1: macOS; -> Mac OS X; & client_info Xcode -> akd
                       for bad in ('macOS;', 'MacOS;'):
                           if bad in txt:
                               txt = txt.replace(bad, 'Mac OS X;')
@@ -149,19 +194,16 @@ jobs:
                               'Ok(info.client_info.replace("macOS;", "Mac OS X;").replace("MacOS;", "Mac OS X;").replace("com.apple.dt.Xcode", "com.apple.akd"))'
                           )
 
-                      # Global patch 2: Modernize outdated CFNetwork/Darwin User-Agent
                       for old_ua in old_user_agents:
                           if old_ua in txt:
                               txt = txt.replace(old_ua, modern_ua)
 
-                      # Scoped GSA-only patch: avoid breaking Developer Portal plist responses
                       if is_gsa_file:
                           if 'com.apple.dt.Xcode' in txt:
                               txt = txt.replace('com.apple.dt.Xcode', 'com.apple.akd')
                           if 'text/x-xml-plist' in txt:
                               txt = txt.replace('text/x-xml-plist', 'text/xml')
 
-                      # Dynamic Anisette URL from env
                       if f.suffix == '.rs':
                           new_lines = []
                           for line in txt.splitlines(keepends=True):
@@ -210,6 +252,7 @@ jobs:
           import androidx.compose.ui.Alignment
           import androidx.compose.ui.Modifier
           import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.platform.LocalView
           import androidx.compose.ui.text.font.FontFamily
           import androidx.compose.ui.text.font.FontWeight
           import androidx.compose.ui.unit.dp
@@ -237,23 +280,33 @@ jobs:
               return when {
                   lower.contains("invalidutf8asciistream") -> AiDiagnosis(
                       title = "ИИ: Сжатый или битый ответ портала",
-                      advice = "Портал Apple вернул сжатый ответ или вмешался провайдер. Включите/смените страну VPN и повторите подпись. Если не поможет — попробуйте другой небольшой .ipa.",
+                      advice = "Портал Apple вернул неожиданный ответ или вмешался провайдер. Включите/смените страну VPN и повторите подпись.",
                       actionType = "CLEAR_CACHE"
                   )
                   lower.contains("decoding response body") || lower.contains("json") -> AiDiagnosis(
                       title = "ИИ: Сервер вернул HTML вместо JSON",
-                      advice = "Текущий Anisette-сервер закрыт Cloudflare или не работает. Нажмите «Исправить автоматически» — я проверю JSON-ответы и переключусь на рабочий сервер.",
+                      advice = "Текущий Anisette-сервер закрыт Cloudflare или не работает. Нажмите «Исправить автоматически» — я проверю JSON и переключусь на рабочий сервер.",
                       actionType = "AUTO_FIX_LOGIN"
                   )
                   lower.contains("-29004") -> AiDiagnosis(
                       title = "ИИ: Несоответствие Anisette (-29004)",
-                      advice = "Apple отклонил токен текущего сервера или старый кэш adi.pb. Нажмите «Исправить автоматически» — я сброшу кэш и подберу проверенный сервер.",
+                      advice = "Apple отклонил все 5 автопопыток на этом сервере. Нажмите «Исправить автоматически» для смены сервера и сброса state.plist/adi.pb, либо смените страну VPN.",
                       actionType = "AUTO_FIX_LOGIN"
                   )
                   lower.contains("503") || lower.contains("unavailable-service") -> AiDiagnosis(
                       title = "ИИ: Блокировка Apple GSA (HTTP 503)",
-                      advice = "Сервер Apple отклонил запрос с этого IP/сервера. Нажмите «Исправить автоматически» для смены сервера; если не поможет — смените страну в VPN.",
+                      advice = "Сервер Apple отклонил запрос с этого IP/сервера. Нажмите «Исправить автоматически» для смены сервера или смените страну VPN.",
                       actionType = "AUTO_FIX_LOGIN"
+                  )
+                  lower.contains("9120") -> AiDiagnosis(
+                      title = "ИИ: Лимит App ID (9120)",
+                      advice = "На бесплатном Apple ID исчерпан лимит 10 App ID за 7 дней. Подождите несколько дней или используйте другой Apple ID.",
+                      actionType = "CLEAR_CACHE"
+                  )
+                  lower.contains("1100") -> AiDiagnosis(
+                      title = "ИИ: Сессия истекла (1100)",
+                      advice = "Нужно заново войти в Apple ID.",
+                      actionType = "CLEAR_CACHE"
                   )
                   lower.contains("22406") || lower.contains("22411") || lower.contains("password") -> AiDiagnosis(
                       title = "ИИ: Неверный пароль или код 2FA",
@@ -280,14 +333,9 @@ jobs:
                       advice = "Обычно возникает из-за повреждённого .ipa, нехватки памяти или сложных расширений внутри IPA. Проверьте свободное место или попробуйте другой .ipa.",
                       actionType = "CLEAR_CACHE"
                   )
-                  lower.contains("команд") || lower.contains("team") -> AiDiagnosis(
-                      title = "ИИ: Нет команды разработчика",
-                      advice = "Нужно перезайти в Apple ID или принять соглашение разработчика. Нажмите «Исправить автоматически» для сброса кэша.",
-                      actionType = "CLEAR_CACHE"
-                  )
                   else -> AiDiagnosis(
                       title = "ИИ: Диагностика ошибки",
-                      advice = "Попробуйте автопочинку: я очищу кэш adi.pb и выберу самый быстрый Anisette-сервер с валидным JSON.",
+                      advice = "Попробуйте автопочинку: я очищу state.plist и adi.pb и выберу самый быстрый Anisette-сервер с валидным JSON.",
                       actionType = "AUTO_FIX_LOGIN"
                   )
               }
@@ -320,13 +368,16 @@ jobs:
                   mutableStateOf(saved)
               }
               var udid by remember { mutableStateOf(prefs.getString("saved_udid", "") ?: "") }
-              var status by remember { mutableStateOf("Готов к работе. Если вход не работает — нажмите «⚡ Автопочинка входа».") }
+              var status by remember { mutableStateOf("Готов к работе. Вход сам делает до 5 автопопыток при -29004.") }
               var isError by remember { mutableStateOf(false) }
               var aiDiagnosis by remember { mutableStateOf<AiDiagnosis?>(null) }
               var signedPath by remember { mutableStateOf<String?>(null) }
               var busy by remember { mutableStateOf(false) }
               var serverPings by remember { mutableStateOf(emptyMap<String, String>()) }
               var logs by remember { mutableStateOf(listOf("[${timeFmt.format(Date())}] Запуск. Активный сервер: $anisetteUrl")) }
+
+              val view = LocalView.current
+              SideEffect { view.keepScreenOn = busy }
 
               val isUdidValid = remember(udid) {
                   val clean = udid.trim()
@@ -348,7 +399,7 @@ jobs:
                   listOf(context.filesDir, context.cacheDir).forEach { dir ->
                       dir.listFiles()?.forEach { f ->
                           val n = f.name.lowercase(Locale.ROOT)
-                          if (n.contains("adi") || n.contains("anisette") || n.endsWith(".pb") || n == "input.ipa") {
+                          if (n.contains("adi") || n.contains("anisette") || n.endsWith(".pb") || n == "state.plist" || n == "input.ipa") {
                               if (f.deleteRecursively()) deleted++
                           }
                       }
@@ -356,7 +407,7 @@ jobs:
                   if (!silent) {
                       isError = false
                       aiDiagnosis = null
-                      status = "Кэш Anisette очищен (удалено: $deleted)."
+                      status = "Кэш входа (state.plist / adi.pb) очищен (удалено: $deleted)."
                   }
                   addLog("Очистка кэша Anisette: удалено $deleted")
               }
@@ -373,7 +424,7 @@ jobs:
                   if (!silent) {
                       isError = false
                       aiDiagnosis = null
-                      status = "Выбран сервер: $clean (кэш adi.pb сброшен)"
+                      status = "Выбран сервер: $clean (кэш state.plist/adi.pb сброшен)"
                   }
                   addLog("Сервер переключён на $clean")
               }
@@ -432,7 +483,7 @@ jobs:
                       busy = true
                       isError = false
                       aiDiagnosis = null
-                      status = "⚡ ИИ-автопочинка: чищу кэш adi.pb и проверяю JSON-ответы серверов..."
+                      status = "⚡ ИИ-автопочинка: чищу state.plist/adi.pb и проверяю JSON-ответы серверов..."
                       addLog("Запущена ИИ-автопочинка входа...")
                       clearAnisetteCache(silent = true)
 
@@ -565,7 +616,7 @@ jobs:
                                   context.cacheDir.absolutePath
                               )
                           }
-                          status = "Подписано успешно! Нажмите «Сохранить signed.ipa»."
+                          status = "Подписано на 7 дней! Нажмите «Сохранить signed.ipa»."
                           addLog("Подпись завершена успешно")
                       } catch (e: Exception) {
                           isError = true
@@ -826,7 +877,7 @@ jobs:
                                           onClick = { clearAnisetteCache() },
                                           modifier = Modifier.fillMaxWidth()
                                       ) {
-                                          Text("Сбросить кэш Anisette (adi.pb)")
+                                          Text("Сбросить вход (state.plist / adi.pb)")
                                       }
                                   }
                               }
@@ -871,6 +922,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app-src/rust
 
       - name: Build native library
         run: |
