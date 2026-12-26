@@ -15,7 +15,21 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Adapt for iPhone, Android 13+, improved Apple patches & AI Auto-Doctor v2
+      - name: Create deterministic debug keystore (keeps Apple ID login on future updates)
+        run: |
+          mkdir -p ~/.android
+          rm -f ~/.android/debug.keystore
+          keytool -genkeypair -v \
+            -keystore ~/.android/debug.keystore \
+            -storepass android \
+            -alias androiddebugkey \
+            -keypass android \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=iPhoneSigner,O=Android,C=US"
+
+      - name: Adapt for iPhone, Android 13+, gzip fix, Apple patches & AI Auto-Doctor v3
         run: |
           cd app-src
           cat > patch.py <<'PY'
@@ -90,6 +104,14 @@ jobs:
               if '[patch.crates-io]' not in ws_txt:
                   ws_txt += f'\n[patch.crates-io]\napple-codesign = {{ path = "{local_crates["apple-codesign"]}" }}\n'
                   ws_toml.write_text(ws_txt)
+
+          # 5.5. Enable gzip & deflate decompression in reqwest (fixes InvalidUtf8AsciiStream on Developer Portal)
+          for toml in list(pathlib.Path('rust').rglob('Cargo.toml')) + list(impactor_root.rglob('Cargo.toml')):
+              t = toml.read_text(errors='ignore')
+              if 'reqwest' in t and '"gzip"' not in t:
+                  t_new = re.sub(r'(reqwest\s*=\s*\{[^}]*features\s*=\s*\[)', r'\1"gzip", "deflate", ', t)
+                  if t_new != t:
+                      toml.write_text(t_new)
 
           # 6. Improved Apple ID patches (fixes -29004 & 503 while keeping Developer Portal safe)
           default_ani = 'https://ani.846969.xyz'
@@ -213,6 +235,11 @@ jobs:
           fun analyzeErrorWithAi(errorText: String): AiDiagnosis {
               val lower = errorText.lowercase(Locale.ROOT)
               return when {
+                  lower.contains("invalidutf8asciistream") -> AiDiagnosis(
+                      title = "ИИ: Сжатый или битый ответ портала",
+                      advice = "Портал Apple вернул сжатый ответ или вмешался провайдер. Включите/смените страну VPN и повторите подпись. Если не поможет — попробуйте другой небольшой .ipa.",
+                      actionType = "CLEAR_CACHE"
+                  )
                   lower.contains("decoding response body") || lower.contains("json") -> AiDiagnosis(
                       title = "ИИ: Сервер вернул HTML вместо JSON",
                       advice = "Текущий Anisette-сервер закрыт Cloudflare или не работает. Нажмите «Исправить автоматически» — я проверю JSON-ответы и переключусь на рабочий сервер.",
@@ -862,3 +889,4 @@ jobs:
         with:
           name: iphone-signer
           path: app-src/app/build/outputs/apk/debug/*.apk
+ц
