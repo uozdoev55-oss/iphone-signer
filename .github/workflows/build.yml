@@ -15,7 +15,7 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Adapt for iPhone, Android 13+, scoped Apple patches & pro UI
+      - name: Adapt for iPhone, Android 13+, improved Apple patches & AI Auto-Doctor UI
         run: |
           cd app-src
           cat > patch.py <<'PY'
@@ -91,7 +91,7 @@ jobs:
                   ws_txt += f'\n[patch.crates-io]\napple-codesign = {{ path = "{local_crates["apple-codesign"]}" }}\n'
                   ws_toml.write_text(ws_txt)
 
-          # 6. Scoped Apple ID patches (GSA-only vs Developer Portal safe)
+          # 6. Improved Apple ID patches (fixes -29004 & 503 while keeping Developer Portal safe)
           old_anisette_urls = [
               'https://ani.sidestore.io',
               'https://ani.v3.sidestore.io',
@@ -115,17 +115,17 @@ jobs:
                       orig = txt
                       is_gsa_file = ('gsa.apple.com' in txt or 'GsService2' in txt) and ('developerservices2.apple.com' not in txt)
 
-                      # Safe global patch 1: macOS; -> Mac OS X; (does not touch `mod macos;`)
+                      # Global patch 1: macOS; -> Mac OS X; & client_info Xcode -> akd (fixes -29004)
                       for bad in ('macOS;', 'MacOS;'):
                           if bad in txt:
                               txt = txt.replace(bad, 'Mac OS X;')
                       if 'Ok(info.client_info)' in txt:
                           txt = txt.replace(
                               'Ok(info.client_info)',
-                              'Ok(info.client_info.replace("macOS;", "Mac OS X;").replace("MacOS;", "Mac OS X;"))'
+                              'Ok(info.client_info.replace("macOS;", "Mac OS X;").replace("MacOS;", "Mac OS X;").replace("com.apple.dt.Xcode", "com.apple.akd"))'
                           )
 
-                      # Safe global patch 2: Modernize outdated CFNetwork/Darwin User-Agent
+                      # Global patch 2: Modernize outdated CFNetwork/Darwin User-Agent
                       for old_ua in old_user_agents:
                           if old_ua in txt:
                               txt = txt.replace(old_ua, modern_ua)
@@ -146,11 +146,11 @@ jobs:
                               for old_u in old_anisette_urls:
                                   if f'"{old_u}"' in line:
                                       if is_const:
-                                          line = line.replace(f'"{old_u}"', '"https://new.ani.sidestore.io"')
+                                          line = line.replace(f'"{old_u}"', '"https://anisette.lillq.me"')
                                       else:
                                           line = line.replace(
                                               f'"{old_u}"',
-                                              'std::env::var("ANISETTE_URL").unwrap_or_else(|_| "https://new.ani.sidestore.io".to_string()).as_str()'
+                                              'std::env::var("ANISETTE_URL").unwrap_or_else(|_| "https://anisette.lillq.me".to_string()).as_str()'
                                           )
                               new_lines.append(line)
                           txt = ''.join(new_lines)
@@ -159,7 +159,7 @@ jobs:
                               if f'"{old_u}"' in txt:
                                   txt = txt.replace(
                                       f'"{old_u}"',
-                                      '(android.system.Os.getenv("ANISETTE_URL") ?: "https://new.ani.sidestore.io")'
+                                      '(android.system.Os.getenv("ANISETTE_URL") ?: "https://anisette.lillq.me")'
                                   )
                       if txt != orig:
                           f.write_text(txt)
@@ -202,6 +202,53 @@ jobs:
           import kotlinx.coroutines.launch
           import kotlinx.coroutines.withContext
 
+          data class AiDiagnosis(
+              val title: String,
+              val advice: String,
+              val actionType: String
+          )
+
+          fun analyzeErrorWithAi(errorText: String): AiDiagnosis {
+              val lower = errorText.lowercase(Locale.ROOT)
+              return when {
+                  lower.contains("-29004") -> AiDiagnosis(
+                      title = "ИИ: Несоответствие Anisette (-29004)",
+                      advice = "Apple отклонил токен текущего сервера или старый кэш adi.pb. Нажмите «Исправить автоматически» — я сброшу кэш и подберу самый быстрый рабочий сервер.",
+                      actionType = "AUTO_FIX_LOGIN"
+                  )
+                  lower.contains("503") || lower.contains("unavailable-service") -> AiDiagnosis(
+                      title = "ИИ: Блокировка Apple GSA (HTTP 503)",
+                      advice = "Сервер Apple отклонил запрос с этого IP/сервера. Нажмите «Исправить автоматически» для смены сервера; если не поможет — смените страну в VPN.",
+                      actionType = "AUTO_FIX_LOGIN"
+                  )
+                  lower.contains("request error") || lower.contains("timeout") || lower.contains("connect") -> AiDiagnosis(
+                      title = "ИИ: Сервер недоступен (Сеть/VPN)",
+                      advice = "Текущий Anisette-сервер не отвечает с вашей сети. Нажмите «Исправить автоматически», чтобы переключиться на доступный сервер.",
+                      actionType = "AUTO_FIX_LOGIN"
+                  )
+                  lower.contains("plist error") || lower.contains("expected a map") -> AiDiagnosis(
+                      title = "ИИ: Ошибка сессии портала (Plist)",
+                      advice = "Сессия Apple ID привязана к старому серверу. Я сброшу кэш и выберу рабочий сервер — после этого перезайдите в Apple ID.",
+                      actionType = "AUTO_FIX_LOGIN"
+                  )
+                  lower.contains("explicit panic") -> AiDiagnosis(
+                      title = "ИИ: Сбой распаковки/подписи IPA",
+                      advice = "Обычно возникает из-за повреждённого .ipa, нехватки памяти (нужно от 2 ГБ) или сложных расширений внутри IPA. Проверьте свободное место или попробуйте другой .ipa.",
+                      actionType = "CLEAR_CACHE"
+                  )
+                  lower.contains("команд") || lower.contains("team") -> AiDiagnosis(
+                      title = "ИИ: Нет команды разработчика",
+                      advice = "Нужно перезайти в Apple ID или принять соглашение разработчика. Нажмите «Исправить автоматически» для сброса кэша.",
+                      actionType = "CLEAR_CACHE"
+                  )
+                  else -> AiDiagnosis(
+                      title = "ИИ: Диагностика ошибки",
+                      advice = "Попробуйте автопочинку: я очищу кэш adi.pb и выберу самый быстрый доступный Anisette-сервер.",
+                      actionType = "AUTO_FIX_LOGIN"
+                  )
+              }
+          }
+
           @Composable
           fun IphoneScreen(identity: AppleIdentity?, onAccount: () -> Unit) {
               val context = LocalContext.current
@@ -211,29 +258,31 @@ jobs:
 
               val presetServers = remember {
                   listOf(
+                      "lillq.me (Авто-пул)" to "https://anisette.lillq.me",
+                      "846969.xyz" to "https://ani.846969.xyz",
                       "new.ani (SideStore)" to "https://new.ani.sidestore.io",
                       "jkcoxson (Mac)" to "https://mac-ani.jkcoxson.com",
                       "ani.sidestore" to "https://ani.sidestore.io",
                       "ani.v3.sidestore" to "https://ani.v3.sidestore.io",
                       "ani.f00.sh" to "https://ani.f00.sh",
-                      "nabzclan" to "https://anisette.nabzclan.vip",
-                      "846969.xyz" to "https://ani.846969.xyz"
+                      "nabzclan" to "https://anisette.nabzclan.vip"
                   )
               }
 
               var selectedTab by remember { mutableStateOf(0) }
               var anisetteUrl by remember {
-                  val saved = prefs.getString("anisette_url", "https://new.ani.sidestore.io") ?: "https://new.ani.sidestore.io"
+                  val saved = prefs.getString("anisette_url", "https://anisette.lillq.me") ?: "https://anisette.lillq.me"
                   runCatching { Os.setenv("ANISETTE_URL", saved, true) }
                   mutableStateOf(saved)
               }
               var udid by remember { mutableStateOf(prefs.getString("saved_udid", "") ?: "") }
-              var status by remember { mutableStateOf("Готов к работе. Войдите в Apple ID и укажите UDID.") }
+              var status by remember { mutableStateOf("Готов к работе. Если вход не работает — нажмите «⚡ Автопочинка входа».") }
               var isError by remember { mutableStateOf(false) }
+              var aiDiagnosis by remember { mutableStateOf<AiDiagnosis?>(null) }
               var signedPath by remember { mutableStateOf<String?>(null) }
               var busy by remember { mutableStateOf(false) }
               var serverPings by remember { mutableStateOf(emptyMap<String, String>()) }
-              var logs by remember { mutableStateOf(listOf("[${timeFmt.format(Date())}] Приложение запущено. Сервер: $anisetteUrl")) }
+              var logs by remember { mutableStateOf(listOf("[${timeFmt.format(Date())}] Запуск. Активный сервер: $anisetteUrl")) }
 
               val isUdidValid = remember(udid) {
                   val clean = udid.trim()
@@ -242,7 +291,7 @@ jobs:
 
               fun addLog(msg: String) {
                   val entry = "[${timeFmt.format(Date())}] $msg"
-                  logs = (logs + entry).takeLast(80)
+                  logs = (logs + entry).takeLast(100)
               }
 
               fun copyText(label: String, text: String) {
@@ -262,12 +311,13 @@ jobs:
                   }
                   if (!silent) {
                       isError = false
-                      status = "Кэш Anisette очищен (удалено объектов: $deleted)."
+                      aiDiagnosis = null
+                      status = "Кэш Anisette очищен (удалено: $deleted)."
                   }
                   addLog("Очистка кэша Anisette: удалено $deleted")
               }
 
-              fun updateServer(newUrl: String) {
+              fun updateServer(newUrl: String, silent: Boolean = false) {
                   val clean = newUrl.trim()
                   val changed = !clean.equals(anisetteUrl, ignoreCase = true)
                   anisetteUrl = clean
@@ -276,8 +326,11 @@ jobs:
                   if (changed) {
                       clearAnisetteCache(silent = true)
                   }
-                  isError = false
-                  status = "Выбран сервер: $clean (кэш adi.pb сброшен)"
+                  if (!silent) {
+                      isError = false
+                      aiDiagnosis = null
+                      status = "Выбран сервер: $clean (кэш adi.pb сброшен)"
+                  }
                   addLog("Сервер переключён на $clean")
               }
 
@@ -287,36 +340,82 @@ jobs:
                   prefs.edit().putString("saved_udid", clean).apply()
               }
 
-              fun pingSingle(url: String): String {
+              fun pingWithMs(url: String): Pair<String, Long> {
                   val start = System.currentTimeMillis()
                   return runCatching {
                       val target = url.trimEnd('/') + "/v3/client_info"
                       val conn = (URL(target).openConnection() as HttpURLConnection).apply {
-                          connectTimeout = 5000
-                          readTimeout = 5000
+                          connectTimeout = 4500
+                          readTimeout = 4500
                           requestMethod = "GET"
                       }
                       val code = conn.responseCode
                       val ms = System.currentTimeMillis() - start
                       conn.disconnect()
-                      "OK ($code, ${ms}ms)"
+                      if (code in 200..399) {
+                          "OK ($code, ${ms}ms)" to ms
+                      } else {
+                          "HTTP $code" to Long.MAX_VALUE
+                      }
                   }.getOrElse {
-                      "Недоступен"
+                      "Недоступен" to Long.MAX_VALUE
                   }
               }
 
               fun testAllServers() {
                   scope.launch {
                       busy = true
-                      addLog("Запущена проверка всех серверов...")
+                      addLog("Проверка всех серверов...")
                       val results = withContext(Dispatchers.IO) {
                           presetServers.map { (_, url) ->
-                              async { url to pingSingle(url) }
+                              async { url to pingWithMs(url).first }
                           }.awaitAll().toMap()
                       }
                       serverPings = results
                       val okCount = results.values.count { it.startsWith("OK") }
                       addLog("Проверка завершена: доступно $okCount из ${results.size}")
+                      busy = false
+                  }
+              }
+
+              fun autoFixLogin(preferNextServer: Boolean = false) {
+                  scope.launch {
+                      busy = true
+                      isError = false
+                      aiDiagnosis = null
+                      status = "⚡ ИИ-автопочинка: чищу кэш adi.pb и ищу лучший сервер..."
+                      addLog("Запущена автопочинка входа...")
+                      clearAnisetteCache(silent = true)
+
+                      val checked = withContext(Dispatchers.IO) {
+                          presetServers.map { (label, url) ->
+                              async { Triple(label, url, pingWithMs(url)) }
+                          }.awaitAll()
+                      }
+
+                      val pingMap = checked.associate { it.second to it.third.first }
+                      serverPings = pingMap
+
+                      val healthy = checked
+                          .filter { it.third.second < Long.MAX_VALUE }
+                          .sortedBy { it.third.second }
+
+                      val chosen = if (preferNextServer && healthy.size > 1) {
+                          healthy.firstOrNull { !it.second.equals(anisetteUrl, ignoreCase = true) } ?: healthy.first()
+                      } else {
+                          healthy.firstOrNull()
+                      }
+
+                      if (chosen != null) {
+                          updateServer(chosen.second, silent = true)
+                          status = "⚡ Готово! Выбран самый быстрый сервер: ${chosen.first} (${chosen.third.second} мс). Кэш сброшен — теперь нажмите «Войти в Apple ID»."
+                          addLog("Автопочинка выбрала ${chosen.second} (${chosen.third.second} мс)")
+                      } else {
+                          isError = true
+                          status = "Ни один Anisette-сервер не ответил. Включите или смените страну в VPN и нажмите «⚡ Автопочинка входа» снова."
+                          aiDiagnosis = analyzeErrorWithAi("request error")
+                          addLog("Автопочинка: нет доступных серверов (нужен VPN)")
+                      }
                       busy = false
                   }
               }
@@ -331,6 +430,7 @@ jobs:
                               withContext(Dispatchers.Main) {
                                   updateUdid(found)
                                   isError = false
+                                  aiDiagnosis = null
                                   status = "UDID извлечён из Pairing-файла."
                                   addLog("UDID извлечён: ${found.take(8)}...")
                               }
@@ -361,6 +461,7 @@ jobs:
                           File(path).delete()
                           withContext(Dispatchers.Main) {
                               isError = false
+                              aiDiagnosis = null
                               status = "Готово! Установите signed.ipa через PairingOTG (кнопка 3)."
                               addLog("Файл signed.ipa успешно сохранён")
                           }
@@ -379,6 +480,7 @@ jobs:
                   if (uri != null && account != null) scope.launch {
                       busy = true
                       isError = false
+                      aiDiagnosis = null
                       signedPath = null
                       status = "Проверяю и копирую IPA..."
                       addLog("Начата подпись IPA (сервер: $anisetteUrl)")
@@ -420,6 +522,7 @@ jobs:
                           isError = true
                           val errMsg = e.message ?: e.toString()
                           status = "Ошибка подписи: $errMsg"
+                          aiDiagnosis = analyzeErrorWithAi(errMsg)
                           addLog("ОШИБКА подписи: $errMsg")
                       } finally {
                           busy = false
@@ -488,10 +591,11 @@ jobs:
                                   Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                       Text("1. Аккаунт Apple ID", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                                       Text(
-                                          text = if (identity != null) "Аккаунт подключён. Можно подписывать файлы." else "Войдите в Apple ID. Сервер: $anisetteUrl",
+                                          text = if (identity != null) "Аккаунт подключён. Можно подписывать файлы." else "Сервер: $anisetteUrl",
                                           style = MaterialTheme.typography.bodySmall
                                       )
                                       Button(
+                                          enabled = !busy,
                                           onClick = {
                                               runCatching { Os.setenv("ANISETTE_URL", anisetteUrl.trim(), true) }
                                               addLog("Переход на экран входа (сервер: $anisetteUrl)")
@@ -500,6 +604,13 @@ jobs:
                                           modifier = Modifier.fillMaxWidth()
                                       ) {
                                           Text(if (identity == null) "Войти в Apple ID" else "Управление аккаунтом")
+                                      }
+                                      FilledTonalButton(
+                                          enabled = !busy,
+                                          onClick = { autoFixLogin(preferNextServer = true) },
+                                          modifier = Modifier.fillMaxWidth()
+                                      ) {
+                                          Text("⚡ Автопочинка входа (сброс + лучший сервер)")
                                       }
                                   }
                               }
@@ -566,6 +677,33 @@ jobs:
                                   }
                               }
 
+                              // AI Auto-Doctor Card
+                              val diag = aiDiagnosis
+                              if (diag != null) {
+                                  Card(
+                                      modifier = Modifier.fillMaxWidth(),
+                                      colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)
+                                  ) {
+                                      Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                          Text("🤖 ${diag.title}", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                                          Text(diag.advice, style = MaterialTheme.typography.bodySmall)
+                                          Button(
+                                              enabled = !busy,
+                                              onClick = {
+                                                  if (diag.actionType == "AUTO_FIX_LOGIN") {
+                                                      autoFixLogin(preferNextServer = true)
+                                                  } else {
+                                                      clearAnisetteCache(silent = false)
+                                                  }
+                                              },
+                                              modifier = Modifier.fillMaxWidth()
+                                          ) {
+                                              Text("🤖 Исправить автоматически")
+                                          }
+                                      }
+                                  }
+                              }
+
                               Card(modifier = Modifier.fillMaxWidth()) {
                                   Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                       Text("Статус", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
@@ -619,8 +757,15 @@ jobs:
 
                               ElevatedCard(modifier = Modifier.fillMaxWidth()) {
                                   Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                      Text("Диагностика", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                                      Text("Диагностика и ИИ", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                                       Button(
+                                          enabled = !busy,
+                                          onClick = { autoFixLogin(preferNextServer = false) },
+                                          modifier = Modifier.fillMaxWidth()
+                                      ) {
+                                          Text("⚡ Автоподбор лучшего сервера")
+                                      }
+                                      FilledTonalButton(
                                           enabled = !busy,
                                           onClick = { testAllServers() },
                                           modifier = Modifier.fillMaxWidth()
