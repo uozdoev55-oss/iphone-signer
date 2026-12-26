@@ -15,7 +15,7 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Adapt for iPhone, Android 13+, improved Apple patches & AI Auto-Doctor UI
+      - name: Adapt for iPhone, Android 13+, improved Apple patches & AI Auto-Doctor v2
         run: |
           cd app-src
           cat > patch.py <<'PY'
@@ -92,6 +92,7 @@ jobs:
                   ws_toml.write_text(ws_txt)
 
           # 6. Improved Apple ID patches (fixes -29004 & 503 while keeping Developer Portal safe)
+          default_ani = 'https://ani.846969.xyz'
           old_anisette_urls = [
               'https://ani.sidestore.io',
               'https://ani.v3.sidestore.io',
@@ -99,6 +100,7 @@ jobs:
               'https://ani.f00.sh',
               'https://anisette.nabzclan.vip',
               'https://mac-ani.jkcoxson.com',
+              'https://anisette.lillq.me',
           ]
           old_user_agents = [
               'CFNetwork/978.0.7 Darwin/18.7.0',
@@ -146,11 +148,11 @@ jobs:
                               for old_u in old_anisette_urls:
                                   if f'"{old_u}"' in line:
                                       if is_const:
-                                          line = line.replace(f'"{old_u}"', '"https://anisette.lillq.me"')
+                                          line = line.replace(f'"{old_u}"', f'"{default_ani}"')
                                       else:
                                           line = line.replace(
                                               f'"{old_u}"',
-                                              'std::env::var("ANISETTE_URL").unwrap_or_else(|_| "https://anisette.lillq.me".to_string()).as_str()'
+                                              f'std::env::var("ANISETTE_URL").unwrap_or_else(|_| "{default_ani}".to_string()).as_str()'
                                           )
                               new_lines.append(line)
                           txt = ''.join(new_lines)
@@ -159,7 +161,7 @@ jobs:
                               if f'"{old_u}"' in txt:
                                   txt = txt.replace(
                                       f'"{old_u}"',
-                                      '(android.system.Os.getenv("ANISETTE_URL") ?: "https://anisette.lillq.me")'
+                                      f'(android.system.Os.getenv("ANISETTE_URL") ?: "{default_ani}")'
                                   )
                       if txt != orig:
                           f.write_text(txt)
@@ -211,9 +213,14 @@ jobs:
           fun analyzeErrorWithAi(errorText: String): AiDiagnosis {
               val lower = errorText.lowercase(Locale.ROOT)
               return when {
+                  lower.contains("decoding response body") || lower.contains("json") -> AiDiagnosis(
+                      title = "ИИ: Сервер вернул HTML вместо JSON",
+                      advice = "Текущий Anisette-сервер закрыт Cloudflare или не работает. Нажмите «Исправить автоматически» — я проверю JSON-ответы и переключусь на рабочий сервер.",
+                      actionType = "AUTO_FIX_LOGIN"
+                  )
                   lower.contains("-29004") -> AiDiagnosis(
                       title = "ИИ: Несоответствие Anisette (-29004)",
-                      advice = "Apple отклонил токен текущего сервера или старый кэш adi.pb. Нажмите «Исправить автоматически» — я сброшу кэш и подберу самый быстрый рабочий сервер.",
+                      advice = "Apple отклонил токен текущего сервера или старый кэш adi.pb. Нажмите «Исправить автоматически» — я сброшу кэш и подберу проверенный сервер.",
                       actionType = "AUTO_FIX_LOGIN"
                   )
                   lower.contains("503") || lower.contains("unavailable-service") -> AiDiagnosis(
@@ -243,7 +250,7 @@ jobs:
                   )
                   else -> AiDiagnosis(
                       title = "ИИ: Диагностика ошибки",
-                      advice = "Попробуйте автопочинку: я очищу кэш adi.pb и выберу самый быстрый доступный Anisette-сервер.",
+                      advice = "Попробуйте автопочинку: я очищу кэш adi.pb и выберу самый быстрый Anisette-сервер с валидным JSON.",
                       actionType = "AUTO_FIX_LOGIN"
                   )
               }
@@ -258,8 +265,7 @@ jobs:
 
               val presetServers = remember {
                   listOf(
-                      "lillq.me (Авто-пул)" to "https://anisette.lillq.me",
-                      "846969.xyz" to "https://ani.846969.xyz",
+                      "846969.xyz (Рекомендуемый)" to "https://ani.846969.xyz",
                       "new.ani (SideStore)" to "https://new.ani.sidestore.io",
                       "jkcoxson (Mac)" to "https://mac-ani.jkcoxson.com",
                       "ani.sidestore" to "https://ani.sidestore.io",
@@ -271,7 +277,8 @@ jobs:
 
               var selectedTab by remember { mutableStateOf(0) }
               var anisetteUrl by remember {
-                  val saved = prefs.getString("anisette_url", "https://anisette.lillq.me") ?: "https://anisette.lillq.me"
+                  val rawSaved = prefs.getString("anisette_url", "https://ani.846969.xyz") ?: "https://ani.846969.xyz"
+                  val saved = if (rawSaved.contains("lillq.me")) "https://ani.846969.xyz" else rawSaved
                   runCatching { Os.setenv("ANISETTE_URL", saved, true) }
                   mutableStateOf(saved)
               }
@@ -340,22 +347,27 @@ jobs:
                   prefs.edit().putString("saved_udid", clean).apply()
               }
 
-              fun pingWithMs(url: String): Pair<String, Long> {
+              fun pingWithJsonCheck(url: String): Pair<String, Long> {
                   val start = System.currentTimeMillis()
                   return runCatching {
                       val target = url.trimEnd('/') + "/v3/client_info"
                       val conn = (URL(target).openConnection() as HttpURLConnection).apply {
-                          connectTimeout = 4500
-                          readTimeout = 4500
+                          connectTimeout = 5000
+                          readTimeout = 5000
                           requestMethod = "GET"
                       }
                       val code = conn.responseCode
                       val ms = System.currentTimeMillis() - start
+                      val body = if (code in 200..299) {
+                          conn.inputStream.bufferedReader().use { it.readText() }
+                      } else ""
                       conn.disconnect()
-                      if (code in 200..399) {
-                          "OK ($code, ${ms}ms)" to ms
-                      } else {
-                          "HTTP $code" to Long.MAX_VALUE
+
+                      val validJson = body.trim().startsWith("{") && body.contains("client_info")
+                      when {
+                          code in 200..299 && validJson -> "OK JSON (${ms}ms)" to ms
+                          code in 200..299 -> "Не JSON (HTML/CF)" to Long.MAX_VALUE
+                          else -> "HTTP $code" to Long.MAX_VALUE
                       }
                   }.getOrElse {
                       "Недоступен" to Long.MAX_VALUE
@@ -365,15 +377,15 @@ jobs:
               fun testAllServers() {
                   scope.launch {
                       busy = true
-                      addLog("Проверка всех серверов...")
+                      addLog("Проверка JSON на всех серверах...")
                       val results = withContext(Dispatchers.IO) {
                           presetServers.map { (_, url) ->
-                              async { url to pingWithMs(url).first }
+                              async { url to pingWithJsonCheck(url).first }
                           }.awaitAll().toMap()
                       }
                       serverPings = results
-                      val okCount = results.values.count { it.startsWith("OK") }
-                      addLog("Проверка завершена: доступно $okCount из ${results.size}")
+                      val okCount = results.values.count { it.startsWith("OK JSON") }
+                      addLog("Проверка завершена: валидных серверов $okCount из ${results.size}")
                       busy = false
                   }
               }
@@ -383,18 +395,17 @@ jobs:
                       busy = true
                       isError = false
                       aiDiagnosis = null
-                      status = "⚡ ИИ-автопочинка: чищу кэш adi.pb и ищу лучший сервер..."
-                      addLog("Запущена автопочинка входа...")
+                      status = "⚡ ИИ-автопочинка: чищу кэш adi.pb и проверяю JSON-ответы серверов..."
+                      addLog("Запущена ИИ-автопочинка входа...")
                       clearAnisetteCache(silent = true)
 
                       val checked = withContext(Dispatchers.IO) {
                           presetServers.map { (label, url) ->
-                              async { Triple(label, url, pingWithMs(url)) }
+                              async { Triple(label, url, pingWithJsonCheck(url)) }
                           }.awaitAll()
                       }
 
-                      val pingMap = checked.associate { it.second to it.third.first }
-                      serverPings = pingMap
+                      serverPings = checked.associate { it.second to it.third.first }
 
                       val healthy = checked
                           .filter { it.third.second < Long.MAX_VALUE }
@@ -408,13 +419,13 @@ jobs:
 
                       if (chosen != null) {
                           updateServer(chosen.second, silent = true)
-                          status = "⚡ Готово! Выбран самый быстрый сервер: ${chosen.first} (${chosen.third.second} мс). Кэш сброшен — теперь нажмите «Войти в Apple ID»."
+                          status = "⚡ Готово! Выбран проверенный сервер: ${chosen.first} (${chosen.third.second} мс). Кэш сброшен — нажмите «Войти в Apple ID»."
                           addLog("Автопочинка выбрала ${chosen.second} (${chosen.third.second} мс)")
                       } else {
                           isError = true
-                          status = "Ни один Anisette-сервер не ответил. Включите или смените страну в VPN и нажмите «⚡ Автопочинка входа» снова."
+                          status = "Ни один сервер не вернул валидный JSON. Включите или смените страну в VPN и нажмите «⚡ Автопочинка входа» снова."
                           aiDiagnosis = analyzeErrorWithAi("request error")
-                          addLog("Автопочинка: нет доступных серверов (нужен VPN)")
+                          addLog("Автопочинка: нет валидных серверов (нужен VPN)")
                       }
                       busy = false
                   }
@@ -610,7 +621,7 @@ jobs:
                                           onClick = { autoFixLogin(preferNextServer = true) },
                                           modifier = Modifier.fillMaxWidth()
                                       ) {
-                                          Text("⚡ Автопочинка входа (сброс + лучший сервер)")
+                                          Text("⚡ Автопочинка входа (JSON + сброс)")
                                       }
                                   }
                               }
@@ -677,7 +688,6 @@ jobs:
                                   }
                               }
 
-                              // AI Auto-Doctor Card
                               val diag = aiDiagnosis
                               if (diag != null) {
                                   Card(
@@ -770,7 +780,7 @@ jobs:
                                           onClick = { testAllServers() },
                                           modifier = Modifier.fillMaxWidth()
                                       ) {
-                                          Text("Проверить все серверы")
+                                          Text("Проверить JSON на всех серверах")
                                       }
                                       OutlinedButton(
                                           enabled = !busy,
